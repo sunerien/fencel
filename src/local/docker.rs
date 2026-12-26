@@ -43,6 +43,18 @@ impl Resource {
     }
 }
 
+fn clean_environment(env: &Value) -> bool {
+    // Only the fixed template's environment is expected. Never print the values.
+    env.as_array().is_some_and(|entries| {
+        entries.iter().all(|entry| {
+            matches!(
+                entry.as_str().and_then(|s| s.split_once('=')),
+                Some(("PATH" | "HOME" | "XDG_CACHE_HOME" | "CLAUDE_CONFIG_DIR", _))
+            )
+        })
+    })
+}
+
 impl Docker {
     pub(super) fn selected() -> Result<Self, Code> {
         let var = |key| env::var(key).map_err(|_| Code::InvalidConfig);
@@ -74,11 +86,19 @@ impl Docker {
         }
         Ok(id.into())
     }
-    pub(super) fn command(&self, args: &[&str]) -> Result<String, Code> {
-        let mut child = Command::new(&self.binary)
-            .env_clear()
+    fn client(&self) -> Command {
+        // Docker can populate container Env from the user's config even with
+        // an empty process environment. Use the system-owned empty directory.
+        let mut cmd = Command::new(&self.binary);
+        cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .args(["--host", &self.socket])
+            .env("DOCKER_CONFIG", "/var/empty")
+            .args(["--host", &self.socket]);
+        cmd
+    }
+    pub(super) fn command(&self, args: &[&str]) -> Result<String, Code> {
+        let mut child = self
+            .client()
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -173,7 +193,8 @@ impl Docker {
         let h = &data["HostConfig"];
         let c = &data["Config"];
         let mounts = data["Mounts"].as_array().ok_or(Code::Denied)?;
-        if c["User"] != "10001:10001"
+        if !clean_environment(&c["Env"])
+            || c["User"] != "10001:10001"
             || c["WorkingDir"] != "/workspace"
             || c["Cmd"] != json!(["python3", "-I", "-c", TASK])
             || h["NetworkMode"] != "none"
@@ -217,10 +238,8 @@ impl Engine for Docker {
             r.volume_name(),
             if write { "" } else { ",readonly" }
         );
-        let mut cmd = Command::new(&self.binary);
-        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
-            "--host",
-            &self.socket,
+        let mut cmd = self.client();
+        cmd.args([
             "run",
             "-i",
             "--rm",
@@ -404,4 +423,25 @@ impl Engine for Docker {
         self.command(&["volume", "rm", &r.volume_name()])?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn network_policy_rejects_injected_environment() {
+    assert!(clean_environment(&json!([
+        "HOME=/tmp/home",
+        "PATH=/usr/bin"
+    ])));
+    for item in [
+        "HtTpS_PrOxY=http://proxy:3128",
+        "ALL_PROXY=test",
+        "no_proxy=*",
+        "Authorization=test",
+        "Proxy-Authorization=test",
+        "SSL_CERT_FILE=test",
+        "ANTHROPIC_API_KEY=test",
+    ] {
+        assert!(!clean_environment(&json!([item])));
+    }
+    assert!(!clean_environment(&Value::Null));
 }
