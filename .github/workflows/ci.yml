@@ -37,24 +37,43 @@ jobs:
         with:
           args: --offline --no-progress '**/*.md'
           fail: true
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Lint all targets for Apple Silicon
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo clippy --workspace --locked --all-features --all-targets --target aarch64-apple-darwin -- -D warnings
 
   prototype:
     name: CPUI prototype (macOS)
     runs-on: macos-15
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Use the pinned Rust toolchain
-        run: rustc --version
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
+      - name: Verify the pinned Rust toolchain runs on Apple Silicon
+        run: |
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+      - name: Cache Cargo dependencies
+        id: cargo_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: cargo-v1-macos-15-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'prototype/Cargo.toml', '.cargo/**') }}
       - name: Check ADR fixtures without Docker
         run: python3 -I -B experiments/adr-0001/run.py
       - name: Test the workspace including local transfers without Docker
         run: cargo test --workspace --locked --all-features
       - run: cargo build --workspace --locked
+      - name: Exclude workspace artifacts from the dependency cache
+        if: steps.cargo_cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace --locked
 
   runtime:
     name: Development image (Linux ARM64)
