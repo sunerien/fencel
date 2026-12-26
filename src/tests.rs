@@ -84,7 +84,15 @@ fn desktop_round_trip() {
                 }
             }
         }
-        assert!(visible(&ctx, "Model ready"));
+        assert!(
+            visible(&ctx, "Model ready"),
+            "phase {phase} did not reach Model ready, visible labels: {:?}",
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+                .collect::<Vec<_>>()
+        );
         assert!(visible(&ctx, "Workspace prepared"));
         for stage in ["Download", "Verification", "Extraction", "Startup"] {
             assert!(visible(&ctx, stage));
