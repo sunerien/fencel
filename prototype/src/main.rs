@@ -1,4 +1,6 @@
-use cpui::{App, Color, IconName as Icon, Options, Theme, Ui};
+use cpui::i18n::{self, Message, Translations};
+use cpui::{App, Color, IconName as Icon, Locale, Options, Theme, Ui, t};
+use std::fmt::Display;
 
 #[cfg(test)]
 mod tests;
@@ -9,9 +11,21 @@ fn theme() -> Theme {
         .with_font_size(15.)
 }
 
+fn translations() -> Translations {
+    Translations::new()
+        .add("en-US", include_str!("../locales/en-US.ftl"))
+        .add("zh-CN", include_str!("../locales/zh-CN.ftl"))
+}
+
+fn initialize_language() {
+    translations().install();
+    i18n::set_language("en-US");
+}
+
 fn main() -> Result<(), cpui::Error> {
+    initialize_language();
     cpui::run(
-        Options::new("Fencel • Interaction prototype")
+        Options::new(t!("window-title").to_string())
             .size(1040, 720)
             .min_size(800, 640)
             .theme(theme()),
@@ -72,18 +86,29 @@ struct Demo {
 }
 
 const PROJECTS: [&str; 2] = ["atlas-web", "orbit-docs"];
-const NETWORKS: [&str; 2] = ["Studio proxy", "Direct"];
-const TEMPLATES: [&str; 2] = ["Linux desktop · Node", "Linux desktop · Python"];
 const LIMITS: [&str; 2] = ["2 CPU · 4 GB", "4 CPU · 8 GB"];
 
-fn choice(ui: &mut Ui<'_>, label: &str, value: &mut usize, options: [&str; 2]) {
+fn networks() -> [Message<'static>; 2] {
+    [t!("studio-proxy"), t!("direct")]
+}
+
+fn templates() -> [Message<'static>; 2] {
+    [t!("node-desktop"), t!("python-desktop")]
+}
+
+fn choice(
+    ui: &mut Ui<'_>,
+    label: Message<'_>,
+    value: &mut usize,
+    [first, second]: [impl Display; 2],
+) {
     ui.row()
         .w_fill()
         .items_center()
         .justify_between()
         .children(|ui| {
-            ui.text(label).font_medium();
-            ui.select(value, &[(0, options[0]), (1, options[1])])
+            ui.text(&label).font_medium();
+            ui.select(value, &[(0, first), (1, second)])
                 .aria_label(label)
                 .w(264);
         });
@@ -108,14 +133,28 @@ impl App for Demo {
                             .font_bold()
                             .text_color(Color::hex(0xffffff));
                     });
-                    ui.text("LOCAL   /   macOS")
+                    ui.text(t!("local-host"))
                         .mono()
                         .text_sm()
                         .text_color(Color::hex(0xd1e4e2));
-                    ui.text("PROTOTYPE  /  SIMULATED DATA")
+                    ui.text(t!("prototype-label"))
                         .mono()
                         .text_sm()
                         .text_color(Color::hex(0xffda93));
+                    if ui
+                        .button(t!("switch-language"))
+                        .icon(Icon::Globe)
+                        .small()
+                        .clicked()
+                    {
+                        let next = if ui.locale() == Locale::zh_cn() {
+                            "en-US"
+                        } else {
+                            "zh-CN"
+                        };
+                        ui.set_language(next);
+                        ui.set_title(t!("window-title"));
+                    }
                 });
             ui.scroll().fill().children(|ui| {
                 ui.column()
@@ -134,15 +173,15 @@ impl Demo {
         match self.page {
             Welcome | Empty => {
                 let ready = self.page == Empty;
-                ui.text("SANDBOXES   /   00").mono().muted();
+                ui.text(t!("sandbox-count")).mono().muted();
                 ui.text(if ready {
-                    "Create your first sandbox"
+                    t!("first-sandbox")
                 } else {
-                    "Prepare your Mac"
+                    t!("prepare-mac")
                 })
                 .text_size(30)
                 .font_bold();
-                ui.text("Work on a project copy in a Linux desktop. Export only the changes you want to keep.").muted();
+                ui.text(t!("welcome-detail")).muted();
                 ui.column()
                     .w_fill()
                     .p(24)
@@ -151,21 +190,9 @@ impl Demo {
                     .rounded(12)
                     .children(|ui| {
                         for (icon, title, detail) in [
-                            (
-                                Icon::Laptop,
-                                "Execution host",
-                                "This Mac  /  local container runtime",
-                            ),
-                            (
-                                Icon::Monitor,
-                                "Linux desktop",
-                                "Embedded display  /  input by permission",
-                            ),
-                            (
-                                Icon::Shield,
-                                "Data access",
-                                "No clipboard sharing, recording or host mounts",
-                            ),
+                            (Icon::Laptop, t!("execution-host"), t!("host-detail")),
+                            (Icon::Monitor, t!("linux-desktop"), t!("desktop-detail")),
+                            (Icon::Shield, t!("data-access"), t!("access-detail")),
                         ] {
                             ui.row().w_fill().items_center().gap(14).children(|ui| {
                                 ui.icon(icon).size(22).text_color(theme().accent);
@@ -174,18 +201,18 @@ impl Demo {
                                     ui.text(detail).muted();
                                 });
                                 if ready {
-                                    ui.badge("Ready").success();
+                                    ui.badge(t!("ready")).success();
                                 } else {
-                                    ui.badge("Unchecked");
+                                    ui.badge(t!("unchecked"));
                                 }
                             });
                         }
                     });
                 if ui
                     .button(if ready {
-                        "New sandbox"
+                        t!("new-sandbox")
                     } else {
-                        "Check environment"
+                        t!("check-environment")
                     })
                     .primary()
                     .icon_end(Icon::ArrowRight)
@@ -193,118 +220,107 @@ impl Demo {
                 {
                     self.page = if ready { Configure } else { Empty };
                 }
-                ui.text("This walkthrough never accesses Docker, project files or Claude.")
-                    .text_sm()
-                    .muted();
+                ui.text(t!("simulation-notice")).text_sm().muted();
             }
             Configure => {
-                ui.heading("New sandbox");
-                ui.text("Copy into /workspace on this Mac. The original stays unchanged.")
-                    .muted();
+                ui.heading(t!("new-sandbox"));
+                ui.text(t!("copy-detail")).muted();
                 ui.row()
                     .w_fill()
                     .items_center()
                     .justify_between()
                     .children(|ui| {
-                        ui.text("Execution host").font_medium();
-                        ui.radio(&mut (), (), "This Mac (local only)");
+                        ui.text(t!("execution-host")).font_medium();
+                        ui.radio(&mut (), (), t!("this-mac"));
                     });
-                choice(ui, "Project copy", &mut self.project, PROJECTS);
-                choice(ui, "Template", &mut self.template, TEMPLATES);
-                choice(ui, "Network", &mut self.network, NETWORKS);
+                choice(ui, t!("project-copy"), &mut self.project, PROJECTS);
+                choice(ui, t!("template"), &mut self.template, templates());
+                choice(ui, t!("network"), &mut self.network, networks());
                 choice(
                     ui,
-                    "API credential",
+                    t!("api-credential"),
                     &mut self.key,
-                    ["None", "Demo key · API only"],
+                    [t!("no-credential"), t!("demo-key")],
                 );
-                choice(ui, "Resources", &mut self.resources, LIMITS);
-                ui.text(
-                    "Egress limited to approved endpoints. Claude Code uses a separate demo login.",
-                )
-                .text_sm()
-                .muted();
+                choice(ui, t!("resources"), &mut self.resources, LIMITS);
+                ui.text(t!("egress-detail")).text_sm().muted();
                 ui.row().gap(10).children(|ui| {
-                    if ui.button("Create sandbox").primary().clicked() {
+                    if ui.button(t!("create-sandbox")).primary().clicked() {
                         self.page = Preparing;
                     }
-                    if self.network == 0 && ui.button("Simulate proxy failure").outline().clicked()
+                    if self.network == 0
+                        && ui.button(t!("simulate-proxy-failure")).outline().clicked()
                     {
                         self.page = ProxyError;
                     }
-                    if ui.button("Back").ghost().clicked() {
+                    if ui.button(t!("back")).ghost().clicked() {
                         self.page = Empty;
                     }
                 });
             }
             ProxyError => {
-                ui.badge("Proxy 407").danger();
-                ui.heading("Proxy authentication failed");
-                ui.text("Policy not installed. Claude authentication not checked. No sandbox was created.");
-                if ui.button("Fix and recheck").primary().clicked() {
+                ui.badge(t!("proxy-status")).danger();
+                ui.heading(t!("proxy-error"));
+                ui.text(t!("proxy-error-detail"));
+                if ui.button(t!("fix-and-recheck")).primary().clicked() {
                     self.page = Configure;
                 }
             }
             Preparing => {
-                ui.heading("Preparing sandbox");
+                ui.heading(t!("preparing"));
                 ui.progress(0.5).w_fill();
-                ui.text(
-                    "Image verified and project copied. Waiting for the simulated policy check.",
-                );
-                if ui.button("Finish setup").primary().clicked() {
+                ui.text(t!("preparing-detail"));
+                if ui.button(t!("finish-setup")).primary().clicked() {
                     self.page = Ready;
                 }
-                if ui.button("Cancel creation").outline().clicked() {
+                if ui.button(t!("cancel-creation")).outline().clicked() {
                     self.page = Configure;
                 }
             }
             Ready => {
-                ui.heading("Sandbox ready");
+                ui.heading(t!("sandbox-ready"));
                 ui.progress(1.).w_fill();
                 for step in [
-                    "Image verified",
-                    "Project copied",
-                    "Egress policy installed",
-                    "Desktop ready",
+                    t!("image-verified"),
+                    t!("project-copied"),
+                    t!("policy-installed"),
+                    t!("desktop-ready"),
                 ] {
                     ui.row().gap(10).items_center().children(|ui| {
                         ui.icon(Icon::Check).text_color(theme().accent);
                         ui.text(step);
                     });
                 }
-                ui.text("Simulated stages complete. Claude authentication remains unchecked.")
-                    .muted();
-                if ui.button("Open desktop").primary().clicked() {
+                ui.text(t!("ready-detail")).muted();
+                if ui.button(t!("open-desktop")).primary().clicked() {
                     self.page = Running;
                 }
             }
             Running => self.running(ui),
             Offline => {
-                ui.badge("Offline · last known state").warning();
-                ui.heading("Display disconnected");
-                ui.text(
-                    "Input released. Tasks stay with the sandbox. Reconnect to check their status.",
-                );
-                if ui.button("Reconnect").primary().clicked() {
+                ui.badge(t!("offline")).warning();
+                ui.heading(t!("disconnected"));
+                ui.text(t!("disconnected-detail"));
+                if ui.button(t!("reconnect")).primary().clicked() {
                     self.page = Running;
                 }
             }
             Stopped | Retained => {
                 ui.heading(if self.page == Stopped {
-                    "Stopped · workspace preserved"
+                    t!("stopped")
                 } else {
-                    "Environment removed · files retained"
+                    t!("retained")
                 });
                 self.files(ui);
                 if !self.exporting {
                     if self.page == Stopped {
-                        if ui.button("Resume sandbox").primary().clicked() {
+                        if ui.button(t!("resume-sandbox")).primary().clicked() {
                             self.page = Running;
                         }
-                        if ui.button("Remove environment").outline().clicked() {
+                        if ui.button(t!("remove-environment")).outline().clicked() {
                             self.page = Remove;
                         }
-                    } else if ui.button("Delete workspace").outline().clicked() {
+                    } else if ui.button(t!("delete-workspace")).outline().clicked() {
                         self.page = Delete;
                     }
                 }
@@ -312,23 +328,23 @@ impl Demo {
             Remove | Delete => {
                 let purge = self.page == Delete;
                 ui.heading(if purge {
-                    "Permanently delete this workspace?"
+                    t!("confirm-delete-title")
                 } else {
-                    "Remove the stopped environment?"
+                    t!("confirm-remove-title")
                 });
-                ui.text(format!("This Mac  /  {}", PROJECTS[self.project]))
+                ui.text(t!("local-project", project = PROJECTS[self.project]))
                     .mono();
                 let effect = if purge {
-                    "All workspace changes will be lost forever. The source and exported copies stay intact."
+                    t!("delete-warning")
                 } else {
-                    "Remove compute and temporary networking. Keep the workspace available for export."
+                    t!("remove-detail")
                 };
                 ui.text(effect);
                 if ui
                     .button(if purge {
-                        "Keep files"
+                        t!("keep-files")
                     } else {
-                        "Keep environment"
+                        t!("keep-environment")
                     })
                     .outline()
                     .clicked()
@@ -337,9 +353,9 @@ impl Demo {
                 }
                 if ui
                     .button(if purge {
-                        "Delete permanently"
+                        t!("delete-permanently")
                     } else {
-                        "Confirm removal"
+                        t!("confirm-removal")
                     })
                     .danger()
                     .clicked()
@@ -364,14 +380,14 @@ impl Demo {
             .justify_between()
             .children(|ui| {
                 ui.heading(PROJECTS[self.project]);
-                ui.badge("Running").success();
-                if ui.button("Disconnect").outline().clicked() {
+                ui.badge(t!("running")).success();
+                if ui.button(t!("disconnect")).outline().clicked() {
                     self.page = Page::Offline;
                     self.input = false;
                 }
                 if self.api == Task::Active || self.code == Task::Active {
-                    ui.badge("End tasks before stopping").warning();
-                } else if ui.button("Stop sandbox").outline().clicked() {
+                    ui.badge(t!("end-tasks")).warning();
+                } else if ui.button(t!("stop-sandbox")).outline().clicked() {
                     self.page = Page::Stopped;
                     self.input = false;
                     self.exporting = false;
@@ -379,15 +395,17 @@ impl Demo {
             });
         ui.text(format!(
             "{}    /    {}    /    {}",
-            TEMPLATES[self.template], NETWORKS[self.network], LIMITS[self.resources]
+            templates()[self.template],
+            networks()[self.network],
+            LIMITS[self.resources]
         ))
         .muted();
         ui.row().gap(8).children(|ui| {
             for (view, label, icon) in [
-                (View::Desktop, "Desktop", Icon::Monitor),
-                (View::Code, "Claude Code", Icon::Terminal),
-                (View::Api, "API session", Icon::MessageSquare),
-                (View::Files, "Files", Icon::Folder),
+                (View::Desktop, t!("desktop"), Icon::Monitor),
+                (View::Code, t!("claude-code"), Icon::Terminal),
+                (View::Api, t!("api-session"), Icon::MessageSquare),
+                (View::Files, t!("files"), Icon::Folder),
             ] {
                 let btn = ui.button(label).icon(icon);
                 if (if self.view == view {
@@ -407,9 +425,9 @@ impl Demo {
             View::Desktop => self.desktop(ui),
             View::Files => self.files(ui),
             View::Api if self.key == 0 => {
-                ui.heading("API credential required");
-                ui.text("Choose a scoped reference. No key value or project content is read.");
-                if ui.button("Select demo key").primary().clicked() {
+                ui.heading(t!("credential-required"));
+                ui.text(t!("credential-detail"));
+                if ui.button(t!("select-key")).primary().clicked() {
                     self.key = 1;
                 }
             }
@@ -431,14 +449,14 @@ impl Demo {
                     .items_center()
                     .justify_between()
                     .children(|ui| {
-                        ui.text("Linux  /  Desktop 1")
+                        ui.text(t!("desktop-name"))
                             .font_medium()
                             .text_color(Color::hex(0xffffff));
                         if ui
                             .button(if self.input {
-                                "Release input"
+                                t!("release-input")
                             } else {
-                                "Grant input"
+                                t!("grant-input")
                             })
                             .clicked()
                         {
@@ -447,7 +465,7 @@ impl Demo {
                     });
                 ui.row().gap(12).children(|ui| {
                     if ui
-                        .button("Browser")
+                        .button(t!("browser"))
                         .icon(Icon::Globe)
                         .disabled(!self.input)
                         .clicked()
@@ -455,7 +473,7 @@ impl Demo {
                         self.browser = true;
                     }
                     if ui
-                        .button("Editor")
+                        .button(t!("editor"))
                         .icon(Icon::Code)
                         .disabled(!self.input)
                         .clicked()
@@ -471,9 +489,9 @@ impl Demo {
                     .bg(Color::hex(0xffffff))
                     .children(|ui| {
                         ui.text(if self.browser {
-                            "Browser   /   localhost:8080"
+                            t!("browser-location")
                         } else {
-                            "Editor   /   /workspace/index.html"
+                            t!("editor-location")
                         })
                         .muted();
                         if self.browser {
@@ -482,35 +500,34 @@ impl Demo {
                             ui.text("<h1>Welcome to Fencel</h1>").mono();
                         }
                         ui.badge(if self.input {
-                            "Demo input enabled"
+                            t!("input-enabled")
                         } else {
-                            "View only"
+                            t!("view-only")
                         });
                     });
             });
-        ui.text("Simulated windows only. Clipboard, file sharing and recording are off.")
-            .muted();
+        ui.text(t!("desktop-notice")).muted();
     }
 
     fn files(&mut self, ui: &mut Ui<'_>) {
         ui.text(format!("{}   /   index.html    +1", PROJECTS[self.project]))
             .mono();
         if self.exporting {
-            ui.heading("Export preview");
-            ui.text("One file to Downloads / Sandbox copy. Stop on name conflicts.");
-            if ui.button("Export copy").primary().clicked() {
+            ui.heading(t!("export-title"));
+            ui.text(t!("export-detail"));
+            if ui.button(t!("export-copy")).primary().clicked() {
                 self.exported = true;
                 self.exporting = false;
             }
-            if ui.button("Back").outline().clicked() {
+            if ui.button(t!("back")).outline().clicked() {
                 self.exporting = false;
             }
         } else {
             ui.text("<h1>Welcome to Fencel</h1>").mono();
             if self.exported {
-                ui.badge("Simulated export complete").success();
+                ui.badge(t!("export-complete")).success();
             }
-            if ui.button("Preview export").primary().clicked() {
+            if ui.button(t!("preview-export")).primary().clicked() {
                 self.exporting = true;
             }
         }
@@ -519,43 +536,42 @@ impl Demo {
 
 fn session(ui: &mut Ui<'_>, task: &mut Task, api: bool) {
     ui.heading(if api {
-        "Claude API · Demo key"
+        t!("api-title")
     } else {
-        "Claude Code · Demo login"
+        t!("code-title")
     });
     ui.text(if api {
-        "Message only · no files attached. Real requests may incur charges."
+        t!("api-notice")
     } else {
-        "Simulated terminal in /workspace. Leaving this view detaches."
+        t!("terminal-notice")
     })
     .muted();
-    ui.text(if api {
-        "Summarize the project layout."
+    if api {
+        ui.text(t!("sample-message")).mono();
     } else {
-        "$ claude \"Review index.html\""
-    })
-    .mono();
+        ui.text("$ claude \"Review index.html\"").mono();
+    }
     if *task == Task::Active {
-        ui.text("Reviewing the project…").mono();
-        if ui.button("Cancel task").outline().clicked() {
+        ui.text(t!("reviewing")).mono();
+        if ui.button(t!("cancel-task")).outline().clicked() {
             *task = Task::Cancelled;
         }
-        if ui.button("Finish demo").primary().clicked() {
+        if ui.button(t!("finish-demo")).primary().clicked() {
             *task = Task::Finished;
         }
     } else {
         if *task == Task::Cancelled {
-            ui.badge("Cancelled · incomplete").warning();
-            ui.text("Reviewing the project…");
+            ui.badge(t!("cancelled")).warning();
+            ui.text(t!("reviewing"));
         }
         if *task == Task::Finished {
-            ui.text("Demo complete · one HTML page.");
+            ui.text(t!("demo-complete"));
         }
         if ui
             .button(if api {
-                "Send demo message"
+                t!("send-message")
             } else {
-                "Start demo task"
+                t!("start-task")
             })
             .primary()
             .clicked()
