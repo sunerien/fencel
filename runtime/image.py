@@ -181,7 +181,7 @@ def build(context, output, target, marker):
     (context / "private.env").write_bytes(marker)
     metadata = output / "metadata.json"
     with log.open("wb") as stream:
-        subprocess.run(
+        result = subprocess.run(
             [
                 *DOCKER,
                 "buildx",
@@ -197,12 +197,15 @@ def build(context, output, target, marker):
             ],
             stdout=stream,
             stderr=subprocess.STDOUT,
-            check=True,
+            check=False,
             env=dict(os.environ, FENCEL_CANARY=marker.decode()),
             timeout=600,
         )
     with log.open("rb") as stream:
         check_stream(stream, marker)
+        if result.returncode:
+            stream.seek(max(0, stream.tell() - 2048))
+            raise RuntimeError("image build failed: " + stream.read().decode(errors="replace"))
     identity = docker("image", "inspect", tag, "--format", "{{.Id}}")
     if marker.decode() in docker("history", "--no-trunc", identity):
         raise ValueError("canary detected in history")

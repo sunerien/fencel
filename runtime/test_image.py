@@ -1,10 +1,12 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import image
 
@@ -28,6 +30,24 @@ class Contracts(unittest.TestCase):
         stream = io.BytesIO(b" " * 65534 + b"synthetic-canary")
         with self.assertRaisesRegex(ValueError, "canary"):
             image.check_stream(stream, b"synthetic-canary")
+
+    def test_failed_build_still_checks_logs_before_showing_errors(self):
+        marker = b"synthetic-canary"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            for detail, error in [
+                (marker, "canary detected"),
+                (b"registry timeout", "registry timeout"),
+            ]:
+
+                def fail(command, **kwargs):
+                    kwargs["stdout"].write(detail)
+                    return subprocess.CompletedProcess(command, 1)
+
+                with patch.object(image.subprocess, "run", fail):
+                    with self.assertRaisesRegex((ValueError, RuntimeError), error) as failure:
+                        image.build(path, path, "dev", marker)
+                    self.assertNotIn(marker.decode(), str(failure.exception))
 
     def test_canary_detected_in_deleted_layer(self):
         with tempfile.TemporaryDirectory() as temp:

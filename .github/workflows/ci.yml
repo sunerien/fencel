@@ -73,6 +73,16 @@ jobs:
           echo 'fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595  trivy.tgz' | sha256sum -c -
           tar -xzf trivy.tgz trivy
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Fetch the pinned Alpine base
+        run: |
+          base=$(jq -er '.base' runtime/templates.json)
+          for delay in 2 5 10; do
+            if docker pull --platform linux/arm64 "$base"; then
+              exit 0
+            fi
+            sleep "$delay"
+          done
+          exit 1
       - name: Build, exercise and scan the development template
         run: python3 -I -B runtime/image.py dev target/runtime-dev
       - name: Retain the build record, vulnerability report and SBOM
