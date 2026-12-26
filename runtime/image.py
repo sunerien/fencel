@@ -143,12 +143,23 @@ def docker(*args, **kwargs):
     return subprocess.check_output([*DOCKER, *args], timeout=600, **kwargs).decode().strip()
 
 
-def manifest_digest(metadata):
+def manifest_digest(metadata, archive, config):
     # The Docker driver can put the config ID in containerimage.digest.
     descriptor = metadata.get("containerimage.descriptor", {})
-    if not descriptor.get("digest"):
-        raise ValueError("missing manifest descriptor")
-    return descriptor["digest"]
+    if descriptor.get("digest"):
+        return descriptor["digest"], "buildkit"
+
+    # Classic engines only expose the saved, potentially recompressed manifest.
+    with tarfile.open(archive) as saved:
+        index = json.load(saved.extractfile("index.json"))
+        (entry,) = index["manifests"]
+        digest = entry["digest"]
+        data = saved.extractfile("blobs/sha256/" + digest.removeprefix("sha256:")).read()
+        if digest != "sha256:" + hashlib.sha256(data).hexdigest():
+            raise ValueError("export manifest digest mismatch")
+        if json.loads(data)["config"]["digest"] != config:
+            raise ValueError("export manifest config mismatch")
+        return digest, "docker-save"
 
 
 def build(context, output, target, marker):
@@ -195,8 +206,7 @@ def build(context, output, target, marker):
     identity = docker("image", "inspect", tag, "--format", "{{.Id}}")
     if marker.decode() in docker("history", "--no-trunc", identity):
         raise ValueError("canary detected in history")
-    manifest = manifest_digest(json.loads(metadata.read_text()))
-    return identity, tag, args, manifest
+    return identity, tag, args, json.loads(metadata.read_text())
 
 
 def smoke(identity, owner, assistant):
@@ -332,7 +342,7 @@ def main():
                 for block in iter(lambda: binary.read(1024 * 1024), b""):
                     digest.update(block)
                 binary_hash = digest.hexdigest()
-        identity, tag, flags, manifest = build(context, args.output, args.target, marker)
+        identity, tag, flags, metadata = build(context, args.output, args.target, marker)
     owner = secrets.token_hex(12)
     print("Test owner", owner, flush=True)
     try:
@@ -340,6 +350,7 @@ def main():
         archive = args.output / "image.tar"
         docker("image", "save", "-o", archive, identity)
         config = check_archive(archive, marker)
+        manifest, source = manifest_digest(metadata, archive, config)
     finally:
         selector = f"label=dev.fencel.check={owner}"
         for cid in docker("ps", "-aq", "--no-trunc", "--filter", selector).splitlines():
@@ -352,6 +363,7 @@ def main():
         "base": CATALOG["base"],
         "configDigest": config,
         "manifestDigest": manifest,
+        "manifestSource": source,
         "tag": tag,
         "buildArgs": flags,
         "versions": versions,

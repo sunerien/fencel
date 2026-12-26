@@ -60,8 +60,10 @@ version when this happens. Never silently substitute a newer package.
   and every saved layer, including content deleted by later layers.
 - `build.json` records target, base, flags, lock hash, observed versions,
   unique local tag, manifest digest and config digest. The latter identifies
-  the configuration in the saved archive. Compare the manifest to the
-  expected release before deployment. Builder and compression differences
+  the configuration in the saved archive. The manifest source is either
+  the BuildKit descriptor or, on classic drivers, the verified OCI manifest
+  from Docker save. An exported manifest can differ from a registry
+  manifest. Compare like sources before deployment. Builder and compression differences
   can change digests. A successful local build does not approve a new digest.
 - `scan.json` must match the saved configuration, include Alpine package
   inventory and contain no HIGH or CRITICAL findings, including unfixed

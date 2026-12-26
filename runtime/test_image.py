@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tarfile
@@ -71,9 +72,29 @@ class Contracts(unittest.TestCase):
             "containerimage.digest": "config",
             "containerimage.descriptor": {"digest": "manifest"},
         }
-        self.assertEqual(image.manifest_digest(metadata), "manifest")
-        with self.assertRaises(ValueError):
-            image.manifest_digest({"containerimage.digest": "unknown"})
+        self.assertEqual(image.manifest_digest(metadata, None, "config"), ("manifest", "buildkit"))
+
+    def test_classic_driver_requires_verified_export_manifest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "saved.tar"
+            blob = json.dumps({"config": {"digest": "config"}}).encode()
+            digest = hashlib.sha256(blob).hexdigest()
+            index = {"manifests": [{"digest": "sha256:" + digest}]}
+            with tarfile.open(path, "w") as archive:
+                for name, data in [
+                    ("index.json", json.dumps(index).encode()),
+                    ("blobs/sha256/" + digest, blob),
+                ]:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            metadata = {"containerimage.digest": "config"}
+            self.assertEqual(
+                image.manifest_digest(metadata, path, "config"),
+                ("sha256:" + digest, "docker-save"),
+            )
+            with self.assertRaisesRegex(ValueError, "config"):
+                image.manifest_digest(metadata, path, "another")
 
     def test_defaults(self):
         options = image.options("sample")
