@@ -4,8 +4,11 @@ The default [GUI Alpha](gui-alpha.md) stays in mock mode. This opt-in build
 uses an explicitly selected Linux ARM64 Docker Engine and a verified local
 image to run a fixed offline readiness task. It exercises the lifecycle
 in [issue #7](https://github.com/sunerien/fencel/issues/7).
-[Reviewed file transfers](workspace-transfers.md) are available. Desktop access,
-user commands, model calls and credentials remain disabled.
+[Reviewed file transfers](workspace-transfers.md) and
+[Mac network diagnostics](adr/0002-local-network-profiles.md) are available.
+The optional settings panel can test a saved route without granting the guest
+network access. Desktop access, user commands, model generation and credentials
+remain disabled.
 
 ## Launch
 

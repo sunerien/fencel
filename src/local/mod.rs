@@ -12,6 +12,7 @@ use std::{
 };
 
 mod docker;
+mod network;
 #[cfg(feature = "local-runtime")]
 pub(crate) mod ui;
 use docker::Docker;
@@ -48,8 +49,14 @@ enum Action {
     Files {
         op: transfer::Files,
     },
+    #[cfg(feature = "local-runtime")]
+    Network {
+        op: network::NetOp,
+    },
     Refresh,
     Create {
+        #[serde(default)]
+        profile: u8,
         id: u64,
         name: Workspace,
         template: Template,
@@ -97,6 +104,8 @@ struct Resource {
     nonce: u64,
     image: String,
     network: NetworkProfile,
+    #[serde(default)]
+    profile: u8,
     template: Template,
     created: u64,
     phase: Phase,
@@ -124,6 +133,8 @@ struct Book {
     generation: u64,
     seq: u64,
     items: Vec<Resource>,
+    #[serde(default)]
+    profiles: Vec<network::Profile>,
     events: Vec<Event>,
 }
 
@@ -145,6 +156,11 @@ impl Book {
             return Err(Code::Denied);
         }
         if self.generation == 0
+            || self.profiles.len() > network::MAX_PROFILES
+            || self
+                .profiles
+                .iter()
+                .any(|p| p.check(network::Site::Mac).is_err())
             || self.items.len() > 64
             || self.events.len() > 12
             || self.events.last().map_or(0, |e| e.seq) != self.seq
@@ -157,6 +173,7 @@ impl Book {
         }
         for (i, r) in self.items.iter().enumerate() {
             if r.id == 0
+                || usize::from(r.profile) > self.profiles.len()
                 || r.nonce == 0
                 || r.image != r.template.config()
                 || r.created == 0
@@ -243,6 +260,7 @@ impl<E: Engine> Runtime<E> {
                 generation: random()?,
                 seq: 0,
                 items: vec![],
+                profiles: vec![],
                 events: vec![],
             },
         };
@@ -328,7 +346,7 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Files { .. } => Err(Code::Denied),
+            Action::Files { .. } | Action::Network { .. } => Err(Code::Denied),
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {
@@ -337,9 +355,18 @@ impl<E: Engine> Runtime<E> {
                 }
                 Ok(())
             }
-            Action::Create { id, name, template } => {
+            Action::Create {
+                id,
+                name,
+                template,
+                profile,
+            } => {
+                self.book
+                    .profile(profile)
+                    .map_err(|_| Code::InvalidConfig)?;
                 if let Ok(old) = self.book.get(id) {
-                    return if old.name == name && old.template == template {
+                    return if old.name == name && old.template == template && old.profile == profile
+                    {
                         Ok(())
                     } else {
                         Err(Code::Conflict)
@@ -364,6 +391,7 @@ impl<E: Engine> Runtime<E> {
                     nonce: random()?,
                     image: template.config().into(),
                     network: NetworkProfile::Offline,
+                    profile,
                     template,
                     created: now(),
                     phase: Phase::Creating,

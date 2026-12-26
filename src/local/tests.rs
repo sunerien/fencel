@@ -7,6 +7,7 @@ fn lifecycle_is_durable_and_mutations_are_scoped() {
     let mut run = Runtime::open(&path, Fake::default()).unwrap();
     assert!(Runtime::open(&path, Fake::default()).is_err());
     let create = Action::Create {
+        profile: 0,
         id: 7,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -18,6 +19,7 @@ fn lifecycle_is_durable_and_mutations_are_scoped() {
     assert_eq!(run.book.seq, seq);
     assert_eq!(
         run.apply(Action::Create {
+            profile: 0,
             id: 8,
             name: Workspace::Studio,
             template: Template::Dev
@@ -26,6 +28,7 @@ fn lifecycle_is_durable_and_mutations_are_scoped() {
     );
     assert_eq!(
         run.apply(Action::Create {
+            profile: 0,
             id: 7,
             name: Workspace::Scratch,
             template: Template::Dev
@@ -71,6 +74,7 @@ fn restart_never_replays_start_or_purges_files() {
         let path = dir.path().join("runtime");
         let mut run = Runtime::open(&path, Fake::default()).unwrap();
         run.apply(Action::Create {
+            profile: 0,
             id: 1,
             name: Workspace::Studio,
             template: Template::Dev,
@@ -176,6 +180,7 @@ fn observations_never_turn_an_outage_into_removal() {
     let dir = tempfile::tempdir().unwrap();
     let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 5,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -224,7 +229,18 @@ fn live_round_trip() {
     let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
     let id = random().unwrap();
     eprintln!("disposable lifecycle id {id:016x}");
+    let profile = run
+        .save_profile(
+            0,
+            network::Profile {
+                mode: network::Mode::HttpProxy,
+                endpoint: "http://proxy-canary.invalid:3128".into(),
+                ..network::Profile::default()
+            },
+        )
+        .unwrap();
     let create = Action::Create {
+        profile,
         id,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -234,6 +250,27 @@ fn live_round_trip() {
     let r = run.book.get(id).unwrap().clone();
     assert_eq!(r.phase, Phase::Running);
     let cid = r.container.as_deref().unwrap();
+    let inspection = run
+        .engine
+        .command(&["inspect", "--format", "{{json .}}", cid])
+        .unwrap();
+    let inspected: serde_json::Value = serde_json::from_str(&inspection).unwrap();
+    let clean = !inspection.contains("proxy-canary")
+        && inspected["HostConfig"]["NetworkMode"] == "none"
+        && inspected["Config"]["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| {
+                let name = item
+                    .as_str()
+                    .unwrap()
+                    .split('=')
+                    .next()
+                    .unwrap()
+                    .to_ascii_lowercase();
+                !name.ends_with("_proxy") && !name.contains("authorization")
+            });
     run.engine
         .command(&["exec", cid, "sh", "-ec", "echo synthetic >/workspace/check"])
         .unwrap();
@@ -247,6 +284,7 @@ fn live_round_trip() {
     run.apply(Action::Remove { id }).unwrap();
     run.apply(Action::Remove { id }).unwrap();
     assert_eq!(run.engine.observe(&r).unwrap(), Observed::Absent);
+    assert!(clean, "workload received a network setting");
     assert!(run.engine.volume(&r).unwrap());
     let data = run
         .engine
@@ -289,6 +327,7 @@ fn failed_health_probe_stops_compute_without_purging_data() {
     )
     .unwrap();
     let action = Action::Create {
+        profile: 0,
         id: 17,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -315,6 +354,7 @@ fn private_view_must_refresh_and_cannot_regress() {
         client.receive().unwrap();
     };
     let create = Action::Create {
+        profile: 0,
         id: 31,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -399,6 +439,7 @@ fn corrupt_or_foreign_journal_is_never_replaced() {
     let path = dir.path().join("state");
     let mut run = Runtime::open(&path, Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 23,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -429,6 +470,7 @@ fn disconnected_probe_preserves_compute_and_volume() {
     let dir = tempfile::tempdir().unwrap();
     let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 3,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -455,6 +497,7 @@ fn two_controllers_cannot_win_the_same_slot() {
                 gate.wait();
                 result.and_then(|mut run| {
                     run.apply(Action::Create {
+                        profile: 0,
                         id,
                         name: Workspace::Studio,
                         template: Template::Dev,
@@ -475,6 +518,7 @@ fn failed_persistence_blocks_effects_until_reopen() {
     let path = dir.path().join("runtime");
     let mut run = Runtime::open(&path, Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 44,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -494,6 +538,7 @@ fn interrupted_creation_cleans_up_only_unstarted_compute() {
     let path = dir.path().join("runtime");
     let mut run = Runtime::open(&path, Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 19,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -528,6 +573,7 @@ fn removal_after_external_restart_never_kills_the_new_task() {
     let dir = tempfile::tempdir().unwrap();
     let mut run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
     run.apply(Action::Create {
+        profile: 0,
         id: 33,
         name: Workspace::Studio,
         template: Template::Dev,
@@ -540,4 +586,350 @@ fn removal_after_external_restart_never_kills_the_new_task() {
     assert_eq!(run.engine.removes, 0);
     run.apply(Action::Refresh).unwrap();
     assert_eq!(run.book.get(33).unwrap().phase, Phase::Restarted);
+}
+
+mod network_contract {
+    use super::network::*;
+    use super::*;
+
+    fn proxy(endpoint: &str) -> Profile {
+        Profile {
+            mode: Mode::HttpProxy,
+            endpoint: endpoint.into(),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn network_rejects_credentials_and_does_not_expand_bypass() {
+        for s in [
+            "http://user:secret@host:80",
+            "http://secret%40host:80",
+            "https://host:80",
+            "socks5://host:443",
+            "http://localhost:0",
+            "http://host:80/path",
+            "http://host:80?Authorization=secret",
+            "http://host:80\r\nAuthorization: secret",
+            "http://127.1:12",
+            "http://0177.0.0.1:80",
+            "http://0x7f000001:80",
+            "http://a..b:8080",
+            "http://*:3128",
+            "http://[::1]:65536",
+        ] {
+            let profile = proxy(s);
+            assert_eq!(profile.validate(), Err(Problem::InvalidProfile));
+            assert!(!format!("{profile:?}").contains("secret"));
+            assert!(serde_json::to_string(&profile).is_err());
+        }
+        let mut profile = proxy("http://[::1]:8080");
+        assert_eq!(profile.validate(), Ok(()));
+        assert_eq!(profile.route(), Route::Proxy);
+        assert_eq!(profile.check(Site::Remote), Err(Problem::RemoteLocalhost));
+        assert_eq!(
+            proxy("http://proxy.example:80").check(Site::Remote),
+            Err(Problem::UnsupportedTarget)
+        );
+        profile.bypass = true;
+        assert_eq!(profile.route(), Route::ExplicitBypass);
+        profile.secret = Some(SecretRef::Proxy);
+        assert_eq!(profile.validate(), Err(Problem::InvalidProfile));
+        profile.bypass = false;
+        assert_eq!(profile.check(Site::Mac), Err(Problem::MissingCredential));
+        assert_eq!(Profile::default().route(), Route::Offline);
+        profile.attempts = 3;
+        assert_eq!(profile.validate(), Err(Problem::InvalidProfile));
+    }
+
+    #[test]
+    fn network_revisions_are_immutable_scoped_and_revalidated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime");
+        let mut run = Runtime::open(&path, Fake::default()).unwrap();
+        let bad = proxy("http://user:secret@localhost:8080");
+        assert!(run.save_profile(0, bad.clone()).is_err());
+        assert!(!path.join(FILE).exists());
+        let first = proxy("http://localhost:8080");
+        assert_eq!(run.save_profile(0, first.clone()), Ok(1));
+        let create = |profile| Action::Create {
+            id: 11,
+            name: Workspace::Studio,
+            template: Template::Dev,
+            profile,
+        };
+        assert!(run.apply(create(2)).is_err());
+        run.apply(create(1)).unwrap();
+        let direct = Profile {
+            mode: Mode::Direct,
+            ..Profile::default()
+        };
+        assert!(run.save_profile(0, direct.clone()).is_err());
+        assert_eq!(run.save_profile(1, direct), Ok(2));
+        assert_eq!(run.apply(create(2)), Err(Code::Conflict));
+        run.apply(create(1)).unwrap();
+        assert_eq!(run.engine.starts, 1);
+        // Fake models a single slot. Supply an empty backend for the second slot.
+        run.engine = Fake::default();
+        run.apply(Action::Create {
+            id: 12,
+            name: Workspace::Scratch,
+            template: Template::Dev,
+            profile: 0,
+        })
+        .unwrap();
+        drop(run);
+        let mut run = Runtime::open(&path, Fake::default()).unwrap();
+        assert_eq!(run.book.get(11).unwrap().profile, 1);
+        assert_eq!(run.book.get(11).unwrap().network, NetworkProfile::Offline);
+        assert_eq!(run.book.get(12).unwrap().profile, 0);
+        assert_eq!(run.book.profile(1).unwrap(), first);
+        run.book.profiles[0] = bad;
+        assert_eq!(run.book.validate(run.store.owner), Err(Code::InvalidState));
+    }
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_offline_and_missing_trust_never_start_a_worker() {
+    use network::*;
+    let dir = tempfile::tempdir().unwrap();
+    let run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
+    let mut never = || panic!("unexpected probe");
+    let mut draft = Profile::default();
+    let report = run.probe(&draft, Site::Mac, &mut never).unwrap();
+    assert_eq!(report.attempt, 0);
+    assert_eq!(report.code, Finding::Offline);
+    draft.mode = Mode::Direct;
+    draft.ca = Trust::LocalPem;
+    assert_eq!(
+        run.probe(&draft, Site::Mac, &mut never).unwrap_err(),
+        Problem::InvalidCa
+    );
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_cancel_reaps_child() {
+    use network::*;
+    let mut cmd = std::process::Command::new("/usr/bin/python3");
+    cmd.args(["-I", "-c", "import time;time.sleep(60)"]);
+    let mut polls = 0;
+    let mut child = cmd.spawn().unwrap();
+    let result = wait_worker(&mut child, 5, &mut || {
+        polls += 1;
+        polls == 3
+    });
+    assert_eq!(result, Err(Problem::Cancelled));
+    assert!(child.try_wait().unwrap().is_some());
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_gui_saves_selects_and_recovers_previous_versions() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 123;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    client.send(Action::Refresh).unwrap();
+    for button in [
+        "Network settings",
+        "Test on Mac",
+        "Direct",
+        "Save revision",
+        "Use for next sandbox",
+        "Create sandbox",
+    ] {
+        if button != "Save revision" {
+            serve(&server, &mut run, 123, &mut last).unwrap();
+        }
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, button), "missing {button}");
+        if button == "Direct" {
+            assert!(visible(&ctx, "Offline · No network request"));
+        }
+        click(&mut ctx, &mut target, &mut client, button);
+    }
+    serve(&server, &mut run, 123, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert_eq!(run.book.items[0].profile, 1);
+    assert_eq!(run.book.items[0].network, NetworkProfile::Offline);
+    assert_eq!(run.book.profiles[0].mode, network::Mode::Direct);
+    assert!(visible(&ctx, "Next check · Offline (r0)"));
+    for button in ["Route r1", "Previous", "Use for next sandbox"] {
+        click(&mut ctx, &mut target, &mut client, button);
+        serve(&server, &mut run, 123, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+    }
+    assert!(visible(&ctx, "Next check · Offline (r0)"));
+    assert_eq!(run.book.items[0].profile, 1);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_worker_reports_407_and_closes_a_live_tunnel_on_cancel() {
+    use network::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = Profile {
+            mode: Mode::HttpProxy,
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            budget: Budget::Quick,
+            ..Profile::default()
+        };
+        let (ready, received) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                if let Ok((s, _)) = listener.accept() {
+                    break s;
+                }
+                assert!(Instant::now() < deadline, "worker did not connect");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let request =
+                b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n";
+            let mut buf = vec![0; request.len()];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, request);
+            if cancel {
+                ready.send(()).unwrap();
+            } else {
+                stream.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authorization: secret-canary\r\n\r\n").unwrap();
+            }
+            assert_eq!(stream.read(&mut buf).unwrap(), 0);
+        });
+        let result = run.probe(&profile, Site::Mac, &mut || received.try_recv().is_ok());
+        responder.join().unwrap();
+        if cancel {
+            assert_eq!(result.unwrap_err(), Problem::Cancelled);
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.code, Finding::Failure(Problem::ProxyAuthRequired));
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(
+                !json.contains("secret")
+                    && !json.contains("Authorization")
+                    && !json.contains("127.0.0.1")
+            );
+        }
+    }
+}
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 123;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    let mut reply = |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, client: &mut Client| {
+        serve(&server, &mut run, 123, &mut last).unwrap();
+        ctx.frame(target, client);
+    };
+    client.send(Action::Refresh).unwrap();
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Network settings");
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Direct");
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    assert!(visible(&ctx, "Checking remote support"));
+    assert!(!visible(&ctx, "Cancel check"));
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote checks are unavailable. No request was sent."
+    ));
+    click(&mut ctx, &mut target, &mut client, "HTTP proxy");
+    assert!(visible(&ctx, "Proxy address"));
+    click(&mut ctx, &mut target, &mut client, "Proxy address");
+    let endpoint = "http://127.0.0.1:3128";
+    ctx.input.text = endpoint.into();
+    ctx.frame(&mut target, &mut client);
+    ctx.frame(&mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Bypass proxy for api.anthropic.com",
+    );
+    assert!(visible(
+        &ctx,
+        "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
+    ));
+    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    for button in ["Attempts 1", "System CA", "Offline", "Direct", "HTTP proxy"] {
+        click(&mut ctx, &mut target, &mut client, button);
+    }
+    assert!(visible(&ctx, endpoint));
+    assert!(visible(&ctx, "Attempts 2"));
+    assert!(visible(&ctx, "network-ca.pem"));
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote loopback belongs to the remote host. No request was sent."
+    ));
+    click(&mut ctx, &mut target, &mut client, "network-ca.pem");
+    click(&mut ctx, &mut target, &mut client, "Test on Mac");
+    click(&mut ctx, &mut target, &mut client, "Cancel check");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(&ctx, "Probe stopped. No profile changes."));
+    assert!(visible(&ctx, endpoint));
+    click(&mut ctx, &mut target, &mut client, "Discard edits");
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "HTTP proxy");
+    assert!(!visible(&ctx, endpoint));
+    click(&mut ctx, &mut target, &mut client, "Proxy address");
+    ctx.input.text = endpoint.into();
+    ctx.frame(&mut target, &mut client);
+    ctx.frame(&mut target, &mut client);
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Bypass proxy for api.anthropic.com",
+    );
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote checks are unavailable. No request was sent."
+    ));
+    for button in ["Save revision", "Use for next sandbox"] {
+        click(&mut ctx, &mut target, &mut client, button);
+        reply(&mut ctx, &mut target, &mut client);
+    }
+    assert!(visible(&ctx, "Next check · Direct · Proxy bypass (r1)"));
+    assert_eq!(run.book.profiles.len(), 1);
 }

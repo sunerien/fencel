@@ -1,4 +1,5 @@
 //! One inherited private channel for the local development view. No listeners.
+mod settings;
 use super::transfer::{Failure, Files, Grant, Page};
 use super::*;
 use crate::{
@@ -6,6 +7,8 @@ use crate::{
     view::{header, panel, theme},
 };
 use cpui::{App, Color, Ui};
+use network::NetOp;
+use settings::Settings;
 use std::{
     io,
     os::{fd::OwnedFd, unix::net::UnixDatagram},
@@ -22,6 +25,8 @@ struct Request {
     generation: u64,
     after: u64,
     action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<network::Profile>,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -29,11 +34,21 @@ pub(super) struct Snapshot {
     generation: u64,
     pub(super) seq: u64,
     pub(super) rows: Vec<Row>,
-    events: Vec<Event>,
+    events: Vec<Activity>,
     confirm: Option<(u64, u64)>,
     pub(super) error: Option<Code>,
     done: bool,
     file: Option<Page>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+}
+// Only send fields displayed in the activity list. Keep a full dashboard
+// within the macOS local datagram budget even with 12 revision references.
+#[derive(Clone, Serialize, Deserialize)]
+struct Activity {
+    seq: u64,
+    id: u64,
+    phase: Phase,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Row {
@@ -41,6 +56,8 @@ pub(super) struct Row {
     name: Workspace,
     template: Template,
     pub(super) phase: Phase,
+    #[serde(rename = "r")]
+    profile: u8,
 }
 impl Snapshot {
     fn at(book: &Book, request: u64) -> Self {
@@ -58,9 +75,20 @@ impl Snapshot {
                     name: r.name,
                     template: r.template,
                     phase: r.phase,
+                    profile: r.profile,
                 })
                 .collect(),
-            events: book.events.iter().rev().take(5).cloned().collect(),
+            events: book
+                .events
+                .iter()
+                .rev()
+                .take(5)
+                .map(|event| Activity {
+                    seq: event.seq,
+                    id: event.id,
+                    phase: event.phase,
+                })
+                .collect(),
             ..Default::default()
         }
     }
@@ -93,6 +121,12 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if let Action::Network { op } = req.action
+        && req.generation == run.book.generation
+        && req.after == run.book.seq
+    {
+        return settings::reply(socket, run, req, op);
+    }
     if let Action::Files { op } = req.action
         && req.generation == run.book.generation
         && req.after == run.book.seq
@@ -184,6 +218,9 @@ pub(super) struct Client {
     pub(super) state: Snapshot,
     pending: bool,
     transfer: bool,
+    network_op: Option<NetOp>,
+    drafts: settings::Drafts,
+    next: (u8, network::Route),
     cancelled: bool,
     hidden: bool,
     clock: Instant,
@@ -203,6 +240,9 @@ impl Client {
             state: Snapshot::default(),
             pending: false,
             transfer: false,
+            network_op: None,
+            drafts: settings::Drafts::default(),
+            next: (0, network::Route::Offline),
             cancelled: false,
             hidden: false,
             clock: Instant::now(),
@@ -214,6 +254,20 @@ impl Client {
         if self.pending {
             return Err(Code::Conflict);
         }
+        let draft = match action {
+            Action::Network {
+                op: NetOp::Test { .. } | NetOp::Save { .. },
+            } => {
+                let draft = &self.state.settings.as_ref().ok_or(Code::Denied)?.draft;
+                draft.validate().map_err(|_| Code::InvalidConfig)?;
+                Some(draft.clone())
+            }
+            _ => None,
+        };
+        self.network_op = match action {
+            Action::Network { op } => Some(op),
+            _ => None,
+        };
         self.transfer = matches!(action, Action::Files { .. });
         if self.transfer {
             self.hidden = false;
@@ -227,10 +281,17 @@ impl Client {
             generation: self.state.generation,
             after: self.state.seq,
             action,
+            draft,
         };
         ipc::send(&self.socket, &req).map_err(|_| Code::Unavailable)?;
+        if !matches!(self.network_op, Some(NetOp::Test { .. })) {
+            self.drafts = settings::Drafts::default();
+        }
         self.clock = Instant::now();
         self.pending = true;
+        if matches!(action, Action::Create { .. }) {
+            self.next = (0, network::Route::Offline);
+        }
         self.state.confirm = None;
         Ok(())
     }
@@ -261,7 +322,58 @@ impl Client {
         }
         Ok(())
     }
+    fn cancel(&self, action: Action) -> bool {
+        ipc::send(
+            &self.socket,
+            &Request {
+                version: VERSION,
+                grant: self.grant,
+                request: self.request,
+                generation: self.state.generation,
+                after: self.state.seq,
+                action,
+                draft: None,
+            },
+        )
+        .is_ok()
+    }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if self.pending
+            && let Some(op) = self.network_op
+        {
+            match op {
+                NetOp::Test {
+                    site: network::Site::Remote,
+                    ..
+                } => {
+                    ui.heading("Checking remote support");
+                    ui.text("Configuration check only. No network request.")
+                        .muted();
+                }
+                NetOp::Test { .. } => {
+                    ui.heading("Testing route on this Mac");
+                    if self.cancelled {
+                        ui.text("Cancellation requested");
+                    } else if ui.button("Cancel check").outline().clicked() {
+                        self.cancelled = self.cancel(Action::Network { op: NetOp::Cancel });
+                    }
+                }
+                NetOp::Load { .. } => {
+                    ui.heading("Loading network settings");
+                }
+                NetOp::Save { .. } => {
+                    ui.heading("Saving network revision");
+                }
+                NetOp::Cancel => {}
+            }
+            return None;
+        }
+        if !self.pending
+            && self.state.error.is_none()
+            && let Some(settings) = &mut self.state.settings
+        {
+            return settings.panel(ui, &mut self.next, &mut self.drafts);
+        }
         if self.transfer && self.pending {
             ui.heading("Preparing files");
             if let Some(count) = self.state.file.as_ref().and_then(|p| p.progress) {
@@ -270,18 +382,7 @@ impl Client {
             if self.cancelled {
                 ui.text("Cancellation requested");
             } else if ui.button("Cancel transfer").outline().clicked() {
-                self.cancelled = ipc::send(
-                    &self.socket,
-                    &Request {
-                        version: VERSION,
-                        grant: self.grant,
-                        request: self.request,
-                        generation: self.state.generation,
-                        after: self.state.seq,
-                        action: Action::Files { op: Files::Cancel },
-                    },
-                )
-                .is_ok();
+                self.cancelled = self.cancel(Action::Files { op: Files::Cancel });
             }
             return None;
         }
@@ -299,6 +400,9 @@ impl Client {
             .justify_between()
             .children(|ui| {
                 ui.text("Local sandboxes").text_size(28).font_bold();
+                if !self.pending && ui.button("Network settings").outline().clicked() {
+                    action = Some(NetOp::load(self.next.0));
+                }
                 if !self.pending && ui.button("Refresh").outline().clicked() {
                     action = Some(Action::Refresh)
                 }
@@ -359,6 +463,14 @@ impl Client {
                         }
                     });
                     ui.text(&crate::domain::CATALOG.tools).text_sm();
+                    let route = match self.next.1 {
+                        network::Route::Offline => "Offline",
+                        network::Route::Direct => "Direct",
+                        network::Route::Proxy => "HTTP proxy",
+                        network::Route::ExplicitBypass => "Direct · Proxy bypass",
+                    };
+                    ui.text(format!("Next check · {route} (r{})", self.next.0))
+                        .text_sm();
                     if self
                         .state
                         .rows
@@ -370,6 +482,7 @@ impl Client {
                         match random() {
                             Ok(id) => {
                                 action = Some(Action::Create {
+                                    profile: self.next.0,
                                     id,
                                     name: self.name,
                                     template: self.template,
@@ -411,7 +524,18 @@ impl Client {
                         row.phase
                     ))
                     .font_semibold();
-                    ui.text(format!("{id:016x}")).mono().text_sm();
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.text(format!("{id:016x}")).mono().text_sm();
+                        if !self.pending
+                            && ui
+                                .button(format!("Route r{}", row.profile))
+                                .small()
+                                .outline()
+                                .clicked()
+                        {
+                            action = Some(NetOp::load(row.profile));
+                        }
+                    });
                     if self.pending {
                         continue;
                     }
@@ -492,7 +616,8 @@ impl App for Client {
             self.pending = false;
             self.state.error = Some(e)
         }
-        let watch = !self.state.rows.is_empty()
+        let watch = self.state.settings.is_none()
+            && !self.state.rows.is_empty()
             && self.state.error.is_none()
             && self.state.confirm.is_none();
         if awaiting_reply && !self.pending && watch {
@@ -777,6 +902,7 @@ pub(super) fn check_cancel(run: &mut Runtime<Docker>, id: u64) {
             generation: run.book.generation,
             after: run.book.seq,
             action: Action::Files { op: Files::Cancel },
+            draft: None,
         },
     )
     .unwrap();
@@ -819,4 +945,35 @@ mod transfer_tests {
             }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn network_full_dashboard_fits_a_local_datagram() {
+    let id = u64::MAX;
+    let phase = Phase::CleanupRequired;
+    let msg = Snapshot {
+        request: id,
+        generation: id,
+        seq: id,
+        done: true,
+        rows: (0..12)
+            .map(|_| Row {
+                id,
+                name: Workspace::Scratch,
+                template: Template::Assistant,
+                phase,
+                profile: network::MAX_PROFILES as u8,
+            })
+            .collect(),
+        events: vec![Activity { seq: id, id, phase }; 5],
+        confirm: Some((id, id)),
+        error: Some(Code::SnapshotRequired),
+        ..Default::default()
+    };
+    let len = serde_json::to_vec(&msg).unwrap().len();
+    assert!(len <= 2048, "{len}");
+    let (a, b) = UnixDatagram::pair().unwrap();
+    ipc::send(&a, &msg).unwrap();
+    ipc::receive::<Snapshot>(&b).unwrap();
 }

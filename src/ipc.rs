@@ -24,12 +24,25 @@ pub(crate) fn send(socket: &UnixDatagram, value: &impl serde::Serialize) -> io::
 }
 
 pub(crate) fn receive<T: serde::de::DeserializeOwned>(socket: &UnixDatagram) -> Result<T, Code> {
+    receive_once(socket)?.ok_or(Code::Unavailable)
+}
+
+// None distinguishes a read timeout from a broken socket or invalid frame.
+fn receive_once<T: serde::de::DeserializeOwned>(socket: &UnixDatagram) -> Result<Option<T>, Code> {
+    use io::ErrorKind::{TimedOut, WouldBlock};
+
     let mut buf = [0; MAX_FRAME + 1];
-    let size = socket.recv(&mut buf).map_err(|_| Code::Unavailable)?;
+    let size = match socket.recv(&mut buf) {
+        Ok(n) => n,
+        Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => return Ok(None),
+        Err(_) => return Err(Code::Unavailable),
+    };
     if size > MAX_FRAME {
         return Err(Code::InvalidInput);
     }
-    serde_json::from_slice(&buf[..size]).map_err(|_| Code::Incompatible)
+    serde_json::from_slice(&buf[..size])
+        .map(Some)
+        .map_err(|_| Code::Incompatible)
 }
 
 pub struct Client {
@@ -69,18 +82,32 @@ impl Client {
             action,
         };
         send(&self.socket, &request).map_err(|_| Code::Unavailable)?;
-        // A timeout may leave the previous response queued. Never replay a mutation.
-        for _ in 0..2 {
-            let reply: Reply = receive(&self.socket)?;
-            if reply.request_id == request_id {
-                return Ok(reply);
-            }
-            if reply.request_id > request_id {
-                break;
-            }
-        }
-        Err(Code::SnapshotRequired)
+        read_reply(request_id, action, || receive_once(&self.socket))
     }
+}
+
+fn read_reply(
+    request_id: u64,
+    action: Action,
+    mut read: impl FnMut() -> Result<Option<Reply>, Code>,
+) -> Result<Reply, Code> {
+    // A durable background write can delay a subscription. Share the two-read
+    // budget with stale replies and never resend a request.
+    for attempt in 0..2 {
+        let Some(reply) = read()? else {
+            if attempt == 0 && matches!(action, Action::Subscribe { .. }) {
+                continue;
+            }
+            return Err(Code::Unavailable);
+        };
+        if reply.request_id == request_id {
+            return Ok(reply);
+        }
+        if reply.request_id > request_id {
+            break;
+        }
+    }
+    Err(Code::SnapshotRequired)
 }
 
 pub fn serve(root: PathBuf, mut command: Command) -> io::Result<ExitStatus> {
@@ -155,6 +182,63 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_subscriptions_can_wait_once_for_an_in_flight_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut controller = Controller::new(dir.path().join("private")).unwrap();
+        let (server, socket) = UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let action = Action::Subscribe { after: 0 };
+        let request = Request {
+            request_id: 9,
+            peer: controller.peer,
+            action,
+        };
+        let reply = controller.handle(&serde_json::to_vec(&request).unwrap());
+        let mut reads = 0;
+        let received = read_reply(9, action, || {
+            reads += 1;
+            if reads == 2 {
+                send(&server, &reply).unwrap();
+            }
+            receive_once(&socket)
+        })
+        .unwrap();
+        assert_eq!(received.request_id, 9);
+        // A subscription before the initial snapshot must still fail.
+        assert_eq!(received.error_code, Some(Code::SnapshotRequired));
+        assert_eq!(reads, 2);
+
+        server.send(b"invalid").unwrap();
+        assert!(matches!(
+            read_reply(9, action, || receive_once(&socket)),
+            Err(Code::Incompatible)
+        ));
+
+        for (action, limit) in [
+            (action, 2),
+            (Action::Snapshot {}, 1),
+            (
+                Action::Create {
+                    workspace: Default::default(),
+                    template: crate::domain::Template::Dev,
+                },
+                1,
+            ),
+            (Action::RetryPull { attempt: 1 }, 1),
+            (Action::CancelPull { attempt: 1 }, 1),
+        ] {
+            let mut reads = 0;
+            let result = read_reply(10, action, || {
+                reads += 1;
+                receive_once(&socket)
+            });
+            assert!(matches!(result, Err(Code::Unavailable)));
+            assert_eq!(reads, limit);
+        }
+    }
+
     #[test]
     fn refresh_discards_a_delayed_reply_without_resending() {
         let dir = tempfile::tempdir().unwrap();

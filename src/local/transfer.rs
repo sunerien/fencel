@@ -640,6 +640,7 @@ mod live {
         let id = random().unwrap();
         eprintln!("disposable copy {id:016x}");
         rt.apply(Action::Create {
+            profile: 0,
             id,
             name: Workspace::Studio,
             template: Template::Dev,
