@@ -835,3 +835,101 @@ fn network_worker_reports_407_and_closes_a_live_tunnel_on_cancel() {
         }
     }
 }
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 123;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    let mut reply = |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, client: &mut Client| {
+        serve(&server, &mut run, 123, &mut last).unwrap();
+        ctx.frame(target, client);
+    };
+    client.send(Action::Refresh).unwrap();
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Network settings");
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Direct");
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    assert!(visible(&ctx, "Checking remote support"));
+    assert!(!visible(&ctx, "Cancel check"));
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote checks are unavailable. No request was sent."
+    ));
+    click(&mut ctx, &mut target, &mut client, "HTTP proxy");
+    assert!(visible(&ctx, "Proxy address"));
+    click(&mut ctx, &mut target, &mut client, "Proxy address");
+    let endpoint = "http://127.0.0.1:3128";
+    ctx.input.text = endpoint.into();
+    ctx.frame(&mut target, &mut client);
+    ctx.frame(&mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Bypass proxy for api.anthropic.com",
+    );
+    assert!(visible(
+        &ctx,
+        "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
+    ));
+    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    for button in ["Attempts 1", "System CA", "Offline", "Direct", "HTTP proxy"] {
+        click(&mut ctx, &mut target, &mut client, button);
+    }
+    assert!(visible(&ctx, endpoint));
+    assert!(visible(&ctx, "Attempts 2"));
+    assert!(visible(&ctx, "network-ca.pem"));
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote loopback belongs to the remote host. No request was sent."
+    ));
+    click(&mut ctx, &mut target, &mut client, "network-ca.pem");
+    click(&mut ctx, &mut target, &mut client, "Test on Mac");
+    click(&mut ctx, &mut target, &mut client, "Cancel check");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(&ctx, "Probe stopped. No profile changes."));
+    assert!(visible(&ctx, endpoint));
+    click(&mut ctx, &mut target, &mut client, "Discard edits");
+    reply(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "HTTP proxy");
+    assert!(!visible(&ctx, endpoint));
+    click(&mut ctx, &mut target, &mut client, "Proxy address");
+    ctx.input.text = endpoint.into();
+    ctx.frame(&mut target, &mut client);
+    ctx.frame(&mut target, &mut client);
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Bypass proxy for api.anthropic.com",
+    );
+    click(&mut ctx, &mut target, &mut client, "Check remote support");
+    reply(&mut ctx, &mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Remote checks are unavailable. No request was sent."
+    ));
+    for button in ["Save revision", "Use for next sandbox"] {
+        click(&mut ctx, &mut target, &mut client, button);
+        reply(&mut ctx, &mut target, &mut client);
+    }
+    assert!(visible(&ctx, "Next check · Direct · Proxy bypass (r1)"));
+    assert_eq!(run.book.profiles.len(), 1);
+}

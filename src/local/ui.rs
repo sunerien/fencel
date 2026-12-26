@@ -218,8 +218,9 @@ pub(super) struct Client {
     pub(super) state: Snapshot,
     pending: bool,
     transfer: bool,
-    probing: bool,
-    next: (u8, network::Mode),
+    network_op: Option<NetOp>,
+    drafts: settings::Drafts,
+    next: (u8, network::Route),
     cancelled: bool,
     hidden: bool,
     clock: Instant,
@@ -239,8 +240,9 @@ impl Client {
             state: Snapshot::default(),
             pending: false,
             transfer: false,
-            probing: false,
-            next: (0, network::Mode::Offline),
+            network_op: None,
+            drafts: settings::Drafts::default(),
+            next: (0, network::Route::Offline),
             cancelled: false,
             hidden: false,
             clock: Instant::now(),
@@ -262,12 +264,10 @@ impl Client {
             }
             _ => None,
         };
-        self.probing = matches!(
-            action,
-            Action::Network {
-                op: NetOp::Test { .. }
-            }
-        );
+        self.network_op = match action {
+            Action::Network { op } => Some(op),
+            _ => None,
+        };
         self.transfer = matches!(action, Action::Files { .. });
         if self.transfer {
             self.hidden = false;
@@ -284,10 +284,13 @@ impl Client {
             draft,
         };
         ipc::send(&self.socket, &req).map_err(|_| Code::Unavailable)?;
+        if !matches!(self.network_op, Some(NetOp::Test { .. })) {
+            self.drafts = settings::Drafts::default();
+        }
         self.clock = Instant::now();
         self.pending = true;
         if matches!(action, Action::Create { .. }) {
-            self.next = (0, network::Mode::Offline);
+            self.next = (0, network::Route::Offline);
         }
         self.state.confirm = None;
         Ok(())
@@ -335,12 +338,33 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
-        if self.probing && self.pending {
-            ui.heading("Testing route on this Mac");
-            if self.cancelled {
-                ui.text("Cancellation requested");
-            } else if ui.button("Cancel check").outline().clicked() {
-                self.cancelled = self.cancel(Action::Network { op: NetOp::Cancel });
+        if self.pending
+            && let Some(op) = self.network_op
+        {
+            match op {
+                NetOp::Test {
+                    site: network::Site::Remote,
+                    ..
+                } => {
+                    ui.heading("Checking remote support");
+                    ui.text("Configuration check only. No network request.")
+                        .muted();
+                }
+                NetOp::Test { .. } => {
+                    ui.heading("Testing route on this Mac");
+                    if self.cancelled {
+                        ui.text("Cancellation requested");
+                    } else if ui.button("Cancel check").outline().clicked() {
+                        self.cancelled = self.cancel(Action::Network { op: NetOp::Cancel });
+                    }
+                }
+                NetOp::Load { .. } => {
+                    ui.heading("Loading network settings");
+                }
+                NetOp::Save { .. } => {
+                    ui.heading("Saving network revision");
+                }
+                NetOp::Cancel => {}
             }
             return None;
         }
@@ -348,7 +372,7 @@ impl Client {
             && self.state.error.is_none()
             && let Some(settings) = &mut self.state.settings
         {
-            return settings.panel(ui, &mut self.next);
+            return settings.panel(ui, &mut self.next, &mut self.drafts);
         }
         if self.transfer && self.pending {
             ui.heading("Preparing files");
@@ -439,7 +463,13 @@ impl Client {
                         }
                     });
                     ui.text(&crate::domain::CATALOG.tools).text_sm();
-                    ui.text(format!("Next check · {:?} (r{})", self.next.1, self.next.0))
+                    let route = match self.next.1 {
+                        network::Route::Offline => "Offline",
+                        network::Route::Direct => "Direct",
+                        network::Route::Proxy => "HTTP proxy",
+                        network::Route::ExplicitBypass => "Direct · Proxy bypass",
+                    };
+                    ui.text(format!("Next check · {route} (r{})", self.next.0))
                         .text_sm();
                     if self
                         .state

@@ -183,7 +183,8 @@ impl Profile {
     pub(super) fn check(&self, site: Site) -> Result<(), Problem> {
         self.validate()?;
         if site == Site::Remote {
-            if let Some((host, _)) = self.proxy()
+            if self.route() == Route::Proxy
+                && let Some((host, _)) = self.proxy()
                 && (host.eq_ignore_ascii_case("localhost")
                     || host.to_ascii_lowercase().ends_with(".localhost")
                     || host

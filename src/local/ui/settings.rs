@@ -164,7 +164,7 @@ impl Problem {
                 "Use http://host:port only. Remove credentials, paths and query strings."
             }
             Self::RemoteLocalhost => {
-                "Loopback belongs to the remote machine. No gateway is inferred."
+                "Remote loopback belongs to the remote host. No request was sent."
             }
             Self::UnsupportedTarget => "Remote checks are unavailable. No request was sent.",
             Self::MissingCredential => {
@@ -196,30 +196,156 @@ impl Problem {
 }
 
 fn choice(ui: &mut Ui<'_>, text: &str, selected: bool) -> bool {
-    let b = ui.button(text).small();
-    (if selected { b.primary() } else { b.outline() }).clicked()
+    button(ui, text, selected, false)
+}
+
+fn button(ui: &mut Ui<'_>, text: &str, primary: bool, disabled: bool) -> bool {
+    let b = ui.button(text).small().disabled(disabled);
+    (if primary { b.primary() } else { b.outline() }).clicked()
+}
+
+// Keep edits in the view only while switching modes within one revision.
+// A rejected URI may contain credentials. Never retain it in the inactive tab.
+#[derive(Default)]
+pub(super) struct Drafts {
+    direct: Option<Profile>,
+    proxy: Option<Profile>,
+}
+
+impl Drafts {
+    fn switch(&mut self, draft: &mut Profile, mode: Mode) {
+        match draft.mode {
+            Mode::Offline => {}
+            Mode::Direct => self.direct = Some(draft.clone()),
+            Mode::HttpProxy => {
+                if draft.proxy().is_none() {
+                    draft.endpoint.clear();
+                }
+                self.proxy = Some(draft.clone());
+            }
+        }
+        *draft = match mode {
+            Mode::Offline => None,
+            Mode::Direct => self.direct.take(),
+            Mode::HttpProxy => self.proxy.take(),
+        }
+        .unwrap_or_else(|| Profile {
+            mode,
+            ..Profile::default()
+        });
+    }
+}
+
+fn proxy_fields(ui: &mut Ui<'_>, draft: &mut Profile) {
+    ui.row().w_fill().gap(12).items_center().children(|ui| {
+        ui.text("Proxy address").font_medium();
+        ui.text_input(&mut draft.endpoint)
+            .aria_label("Proxy address")
+            .placeholder("http://host:port · No credentials")
+            .max_length(207);
+    });
+    ui.row().gap(8).children(|ui| {
+        if button(ui, "Proxy SecretRef", draft.secret.is_some(), draft.bypass) {
+            draft.secret = draft.secret.is_none().then_some(SecretRef::Proxy);
+        }
+        if button(
+            ui,
+            "Bypass proxy for api.anthropic.com",
+            draft.bypass,
+            draft.secret.is_some(),
+        ) {
+            draft.bypass = !draft.bypass;
+        }
+    });
+}
+
+fn limits(ui: &mut Ui<'_>, draft: &mut Profile) {
+    ui.row().gap(8).children(|ui| {
+        let (c, r, t) = draft.budget.seconds();
+        if choice(ui, &format!("Connect {c}s / Read {r}s / Total {t}s"), false) {
+            draft.budget = match draft.budget {
+                Budget::Quick => Budget::Normal,
+                Budget::Normal => Budget::Quick,
+            };
+        }
+        if choice(ui, &format!("Attempts {}", draft.attempts), false) {
+            draft.attempts = 3 - draft.attempts;
+        }
+        if choice(
+            ui,
+            match draft.ca {
+                Trust::System => "System CA",
+                Trust::LocalPem => "network-ca.pem",
+            },
+            false,
+        ) {
+            draft.ca = match draft.ca {
+                Trust::System => Trust::LocalPem,
+                Trust::LocalPem => Trust::System,
+            };
+        }
+    });
 }
 
 impl Settings {
-    pub(super) fn panel(&mut self, ui: &mut Ui<'_>, next: &mut (u8, Mode)) -> Option<Action> {
-        let mut action = None;
+    pub(super) fn panel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        next: &mut (u8, Route),
+        drafts: &mut Drafts,
+    ) -> Option<Action> {
+        let mut action = self.navigation(ui);
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(Color::hex(0xffffff))
+            .bordered()
+            .rounded(12)
+            .children(|ui| {
+                self.fields(ui, drafts);
+                action = self.actions(ui, next).or(action);
+            });
+        self.results(ui);
+        action
+    }
+
+    fn navigation(&self, ui: &mut Ui<'_>) -> Option<Action> {
         let revision = self.revision;
+        let mut action = None;
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.text("Network settings").text_size(28).font_bold();
+                ui.row().gap(10).items_center().children(|ui| {
+                    if revision > 0 && choice(ui, "Previous", false) {
+                        action = Some(NetOp::load(revision - 1))
+                    }
+                    ui.text(if revision == 0 {
+                        "Built-in · r0".into()
+                    } else {
+                        format!("r{revision} of {}", self.latest)
+                    })
+                    .text_sm()
+                    .font_medium();
+                    if revision < self.latest && choice(ui, "Next", false) {
+                        action = Some(NetOp::load(revision + 1))
+                    }
+                    if choice(ui, "Back to sandboxes", false) {
+                        action = Some(Action::Refresh);
+                    }
+                });
+            });
+        ui.text("Mac diagnostics   /   Sandbox offline   /   Model authentication unchecked")
+            .muted();
+        action
+    }
+
+    fn fields(&mut self, ui: &mut Ui<'_>, drafts: &mut Drafts) {
         let draft = &mut self.draft;
         let before = draft.clone();
-        ui.row().gap(10).items_center().children(|ui| {
-            ui.heading(format!("Network · r{revision} of {}", self.latest));
-            if revision > 0 && choice(ui, "Previous", false) {
-                action = Some(NetOp::load(revision - 1))
-            }
-            if revision < self.latest && choice(ui, "Next", false) {
-                action = Some(NetOp::load(revision + 1))
-            }
-            if choice(ui, "Back to sandboxes", false) {
-                action = Some(Action::Refresh);
-            }
-        });
-        ui.text("This Mac only · Sandbox policy: offline · Model authentication: not checked")
-            .text_sm();
         ui.row().gap(8).children(|ui| {
             for (mode, name) in [
                 (Mode::Offline, "Offline"),
@@ -227,56 +353,15 @@ impl Settings {
                 (Mode::HttpProxy, "HTTP proxy"),
             ] {
                 if choice(ui, name, draft.mode == mode) && mode != draft.mode {
-                    *draft = Profile {
-                        mode,
-                        ..Profile::default()
-                    };
+                    drafts.switch(draft, mode);
                 }
             }
         });
         if draft.mode == Mode::HttpProxy {
-            ui.text_input(&mut draft.endpoint)
-                .placeholder("http://host:port · No credentials")
-                .max_length(207);
-            ui.row().gap(8).children(|ui| {
-                if choice(ui, "Proxy SecretRef", draft.secret.is_some()) {
-                    draft.secret = if draft.secret.is_some() {
-                        None
-                    } else {
-                        Some(SecretRef::Proxy)
-                    };
-                }
-                if choice(ui, "Bypass proxy for api.anthropic.com", draft.bypass) {
-                    draft.bypass = !draft.bypass;
-                }
-            });
+            proxy_fields(ui, draft);
         }
         if draft.mode != Mode::Offline {
-            ui.row().gap(6).children(|ui| {
-                let (c, r, t) = draft.budget.seconds();
-                if choice(ui, &format!("Connect {c}s / Read {r}s / Total {t}s"), false) {
-                    draft.budget = match draft.budget {
-                        Budget::Quick => Budget::Normal,
-                        Budget::Normal => Budget::Quick,
-                    };
-                }
-                if choice(ui, &format!("Attempts {}", draft.attempts), false) {
-                    draft.attempts = 3 - draft.attempts;
-                }
-                if choice(
-                    ui,
-                    match draft.ca {
-                        Trust::System => "System CA",
-                        Trust::LocalPem => "network-ca.pem",
-                    },
-                    false,
-                ) {
-                    draft.ca = match draft.ca {
-                        Trust::System => Trust::LocalPem,
-                        Trust::LocalPem => Trust::System,
-                    };
-                }
-            });
+            limits(ui, draft);
         }
         if before != *draft {
             self.problem = None;
@@ -285,79 +370,124 @@ impl Settings {
             self.details = Details::new(draft, Site::Mac);
         }
         let valid = draft.check(Site::Mac);
-        ui.row().gap(8).children(|ui| {
-            if valid.is_ok() {
-                if choice(ui, "Test on Mac", false) {
+        let empty = draft.mode == Mode::HttpProxy && draft.endpoint.is_empty();
+        if empty {
+            ui.text("Enter an HTTP proxy address and port to test or save.")
+                .text_sm()
+                .muted();
+        } else if let Err(problem) = valid {
+            hint(ui, problem);
+        } else {
+            let route = match draft.route() {
+                Route::Offline => "Offline · No DNS or connection",
+                Route::Proxy => "Mac resolves proxy · Proxy resolves model",
+                Route::ExplicitBypass => "Direct connection · Proxy bypassed for api.anthropic.com",
+                Route::Direct => "Direct connection · Mac resolves model",
+            };
+            ui.text(route).font_medium().text_sm();
+        }
+        ui.separator();
+    }
+    fn actions(&self, ui: &mut Ui<'_>, next: &mut (u8, Route)) -> Option<Action> {
+        let mut action = None;
+        let revision = self.revision;
+        let draft = &self.draft;
+        let changed = *draft != self.saved;
+        ui.row().gap(8).items_center().children(|ui| {
+            let disabled = draft.check(Site::Mac).is_err();
+            for (name, site) in [
+                ("Test on Mac", Site::Mac),
+                ("Check remote support", Site::Remote),
+            ] {
+                if button(ui, name, false, disabled) {
                     action = Some(Action::Network {
-                        op: NetOp::Test {
-                            revision,
-                            site: Site::Mac,
-                        },
+                        op: NetOp::Test { revision, site },
                     });
-                }
-                if choice(ui, "Check remote support", false) {
-                    action = Some(Action::Network {
-                        op: NetOp::Test {
-                            revision,
-                            site: Site::Remote,
-                        },
-                    });
-                }
-                if *draft != self.saved {
-                    if choice(ui, "Save revision", true) {
-                        action = Some(Action::Network {
-                            op: NetOp::Save {
-                                revision,
-                                expected: self.latest,
-                            },
-                        });
-                    }
-                } else if choice(ui, "Use for next sandbox", true) {
-                    *next = (revision, draft.mode);
-                    action = Some(Action::Refresh);
                 }
             }
-            if *draft != self.saved && choice(ui, "Discard edits", false) {
-                action = Some(NetOp::load(revision));
+            if changed {
+                if button(ui, "Save revision", true, disabled) {
+                    action = Some(Action::Network {
+                        op: NetOp::Save {
+                            revision,
+                            expected: self.latest,
+                        },
+                    });
+                }
+                if choice(ui, "Discard edits", false) {
+                    action = Some(NetOp::load(revision));
+                }
+            } else if choice(ui, "Use for next sandbox", true) {
+                *next = (revision, draft.route());
+                action = Some(Action::Refresh);
             }
         });
-        if let Some(problem) = valid.err().or(self.problem) {
-            ui.text(format!("{problem:?} · {}", problem.hint()))
-                .text_sm();
-        } else if self.saved_now {
-            ui.text("Saved on this Mac. Select the revision to use it for a new sandbox.");
-        } else if *draft != self.saved {
-            ui.text("Valid draft · Not saved").text_sm();
-        }
-        if let Some(report) = &self.report {
-            show_report(ui, report, draft.route());
-        }
-        let dns = match self.details.dns {
-            Dns::None => "No DNS or connection",
-            Dns::MacThenProxy => "Mac resolves proxy · Proxy resolves model",
-            Dns::Mac if draft.bypass => "Mac resolves model · Explicit direct bypass",
-            Dns::Mac => "Mac resolves model · Direct",
-        };
-        ui.text(dns).font_semibold();
-        if draft.mode != Mode::Offline {
-            ui.text(format!(
-                "GET {} · TLS verification required · No API key",
-                self.details.destination
-            ))
-            .text_sm();
-        }
-        ui.text("Source: local profile · Environment proxies and NO_PROXY ignored")
-            .text_sm();
-        ui.text("127.0.0.1 refers to this Mac. Guests and remote hosts have their own loopback.")
-            .text_sm();
+
         action
     }
+
+    fn results(&self, ui: &mut Ui<'_>) {
+        let revision = self.revision;
+        let draft = &self.draft;
+        if let Some(problem) = self.problem {
+            hint(ui, problem);
+        } else if let Some(report) = &self.report {
+            show_report(ui, report, draft.route());
+        } else if self.saved_now {
+            ui.text(format!(
+                "Saved r{revision} on this Mac. Select it to use it for a new sandbox."
+            ))
+            .font_medium();
+        }
+        ui.column().w_fill().gap(5).children(|ui| {
+            if draft.mode != Mode::Offline {
+                ui.text(format!(
+                    "GET {} · TLS verification required · No API key",
+                    self.details.destination
+                ))
+                .text_sm();
+            }
+            let source = if *draft != self.saved {
+                "Unsaved draft".to_string()
+            } else {
+                format!("Local profile r{revision}")
+            };
+            ui.text(format!(
+                "{source} · Environment proxies and NO_PROXY ignored"
+            ))
+            .text_sm()
+            .muted();
+            ui.text(
+                "127.0.0.1 refers to this Mac. Guests and remote hosts have their own loopback.",
+            )
+            .text_sm()
+            .muted();
+        });
+    }
+}
+
+fn hint(ui: &mut Ui<'_>, problem: Problem) {
+    let color = match problem {
+        Problem::Cancelled | Problem::UnsupportedTarget | Problem::RemoteLocalhost => {
+            Color::hex(0x365b64)
+        }
+        _ => Color::hex(0xa12d26),
+    };
+    ui.text(problem.hint())
+        .text_color(color)
+        .font_medium()
+        .text_sm();
 }
 
 fn show_report(ui: &mut Ui<'_>, report: &Report, route: Route) {
     if report.code == Finding::Offline {
         ui.text("Offline · No network request");
         return;
+    }
+    if report.attempt == 0
+        && let Finding::Failure(p) = report.code
+    {
+        return hint(ui, p);
     }
     let mut stages = vec![];
     for stage in [
@@ -376,7 +506,14 @@ fn show_report(ui: &mut Ui<'_>, report: &Report, route: Route) {
         } else {
             "skipped"
         };
-        stages.push(format!("{stage:?} {state}"));
+        let label = match stage {
+            Stage::Dns => "DNS",
+            Stage::Tcp => "TCP",
+            Stage::Connect => "CONNECT",
+            Stage::Tls => "TLS",
+            Stage::Endpoint => "Endpoint",
+        };
+        stages.push(format!("{label} {state}"));
     }
     ui.text(format!(
         "Mac · Attempt {} · {}",
@@ -391,9 +528,7 @@ fn show_report(ui: &mut Ui<'_>, report: &Report, route: Route) {
                 report.status.unwrap_or_default()
             ));
         }
-        Finding::Failure(p) => {
-            ui.text(format!("{p:?} · {}", p.hint())).text_sm();
-        }
+        Finding::Failure(p) => hint(ui, p),
         Finding::Offline => {}
     }
 }
@@ -401,6 +536,21 @@ fn show_report(ui: &mut Ui<'_>, report: &Report, route: Route) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_drafts_do_not_cache_rejected_proxy_credentials() {
+        let mut drafts = Drafts::default();
+        let mut draft = Profile {
+            mode: Mode::HttpProxy,
+            endpoint: "http://user:secret@localhost:8080".into(),
+            ..Profile::default()
+        };
+        drafts.switch(&mut draft, Mode::Direct);
+        assert!(draft.endpoint.is_empty());
+        drafts.switch(&mut draft, Mode::HttpProxy);
+        assert!(draft.endpoint.is_empty());
+        assert_eq!(draft.validate(), Err(Problem::InvalidProfile));
+    }
+
     #[test]
     fn network_private_frame_separates_sources_and_limits_data() {
         let label = "a".repeat(60);
