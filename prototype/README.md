@@ -18,6 +18,22 @@ cd prototype
 cargo run --locked
 ```
 
+## Switch languages
+
+The prototype starts in English. Use the globe button at the top right to
+switch between English and Simplified Chinese. On the first screen, press
+Tab followed by Enter to switch with the keyboard.
+
+Switching updates the window title and interface in place. It preserves
+your selections, desktop input grant, active tasks and pending confirmations.
+Project names, paths, commands and file contents stay unchanged. The
+language choice lasts until you quit.
+
+To edit the interface text, update the matching messages in
+[English](locales/en-US.ftl) and [Simplified Chinese](locales/zh-CN.ftl).
+The catalogs are embedded at build time. Tests compare message IDs and
+variables across both languages.
+
 ## Walkthrough
 
 1. Choose **Check environment** and **New sandbox**. Inspect the local
@@ -37,7 +53,7 @@ cargo run --locked
 
 ## Verification record
 
-On macOS 27.2.1 (arm64), Rust 1.100.1 and CPUI 0.1.3, the five offscreen
+On macOS 27.2.1 (arm64), Rust 1.100.1 and CPUI 0.1.3, the original five offscreen
 tests exercised the flow above through CPUI controls, including Tab and
 Enter on first launch. Reviewed rendered frames at 800 × 640 and
 1040 × 720. The first pass exposed low contrast in the simulation label
