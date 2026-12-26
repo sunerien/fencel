@@ -57,6 +57,10 @@ impl Store {
     }
 
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, 4096)
+    }
+
+    pub(crate) fn read_bounded(&self, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
         self.verify_directory()?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match openat(&self.directory, name, flags, Mode::empty()) {
@@ -73,8 +77,8 @@ impl Store {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let mut bytes = vec![];
-        file.take(4097).read_to_end(&mut bytes)?;
-        if bytes.len() > 4096 {
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Some(bytes))
@@ -103,9 +107,21 @@ impl Store {
 
     pub fn save(&self, sandbox: &Sandbox) -> Result<(), Code> {
         sandbox.validate(self.owner)?;
+        self.write_json("sandbox.json", sandbox, 4096)
+    }
+
+    pub(crate) fn write_json(
+        &self,
+        dest: &str,
+        data: &impl serde::Serialize,
+        limit: u64,
+    ) -> Result<(), Code> {
         self.verify_directory().map_err(|_| Code::Denied)?;
         // Resolve both paths relative to the locked directory, even across renames.
-        let bytes = serde_json::to_vec(sandbox).map_err(|_| Code::InvalidState)?;
+        let bytes = serde_json::to_vec(data).map_err(|_| Code::InvalidState)?;
+        if bytes.len() as u64 > limit {
+            return Err(Code::InvalidState);
+        }
         let name = format!(
             "pending-{:016x}",
             getrandom::u64().map_err(|_| Code::Unavailable)?
@@ -118,11 +134,13 @@ impl Store {
         let result = temp
             .write_all(&bytes)
             .and_then(|_| temp.sync_all())
-            .and_then(|_| Ok(renameat(dir, &name, dir, "sandbox.json")?));
+            .and_then(|_| Ok(renameat(dir, &name, dir, dest)?));
         if result.is_err() {
             let _ = unlinkat(dir, &name, AtFlags::empty());
         }
-        result.map_err(|_| Code::Unavailable)
+        result
+            .and_then(|_| self.directory.sync_all())
+            .map_err(|_| Code::Unavailable)
     }
 }
 #[cfg(test)]

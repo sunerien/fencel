@@ -337,6 +337,9 @@ pub struct Catalog {
     pub claude: Tool,
     #[serde(rename = "referenceDigests")]
     digests: Digests,
+    #[cfg(any(test, feature = "local-runtime"))]
+    #[serde(rename = "localConfigDigests")]
+    local: Digests,
 }
 #[derive(Deserialize)]
 pub struct Tool {
@@ -354,6 +357,13 @@ pub static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
 });
 
 impl Template {
+    #[cfg(any(test, feature = "local-runtime"))]
+    pub fn config(self) -> &'static str {
+        match self {
+            Self::Dev => &CATALOG.local.dev,
+            Self::Assistant => &CATALOG.local.assistant,
+        }
+    }
     pub fn supported(self, arch: &str) -> bool {
         arch == "aarch64" && CATALOG.platform == "linux/arm64"
     }

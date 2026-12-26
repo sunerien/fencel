@@ -14,7 +14,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_millis(800);
 const STEP: Duration = Duration::from_millis(600);
 
-fn send(socket: &UnixDatagram, value: &impl serde::Serialize) -> io::Result<()> {
+pub(crate) fn send(socket: &UnixDatagram, value: &impl serde::Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME {
         return Err(io::ErrorKind::InvalidData.into());
@@ -23,7 +23,7 @@ fn send(socket: &UnixDatagram, value: &impl serde::Serialize) -> io::Result<()> 
     Ok(())
 }
 
-fn receive<T: serde::de::DeserializeOwned>(socket: &UnixDatagram) -> Result<T, Code> {
+pub(crate) fn receive<T: serde::de::DeserializeOwned>(socket: &UnixDatagram) -> Result<T, Code> {
     let mut buf = [0; MAX_FRAME + 1];
     let size = socket.recv(&mut buf).map_err(|_| Code::Unavailable)?;
     if size > MAX_FRAME {
@@ -37,19 +37,24 @@ pub struct Client {
     peer: Peer,
 }
 
+pub(crate) fn inherited_socket() -> Result<UnixDatagram, Code> {
+    let fd = io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| Code::Unavailable)?;
+    let socket = UnixDatagram::from(fd);
+    socket
+        .set_read_timeout(Some(TIMEOUT))
+        .map_err(|_| Code::Unavailable)?;
+    socket
+        .set_write_timeout(Some(TIMEOUT))
+        .map_err(|_| Code::Unavailable)?;
+    Ok(socket)
+}
+
 impl Client {
     pub fn inherited() -> Result<Self, Code> {
-        let fd = io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|_| Code::Unavailable)?;
-        let socket = UnixDatagram::from(fd);
-        socket
-            .set_read_timeout(Some(TIMEOUT))
-            .map_err(|_| Code::Unavailable)?;
-        socket
-            .set_write_timeout(Some(TIMEOUT))
-            .map_err(|_| Code::Unavailable)?;
+        let socket = inherited_socket()?;
         let peer: Peer = receive(&socket)?;
         if peer.version != crate::domain::VERSION {
             return Err(Code::Incompatible);

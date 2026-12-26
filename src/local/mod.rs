@@ -1,0 +1,543 @@
+//! Opt-in local lifecycle. The controller owns the engine and durable state.
+#[cfg(feature = "local-runtime")]
+mod transfer;
+use crate::{
+    domain::{Code, NetworkProfile, Template, Workspace},
+    store::Store,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+mod docker;
+#[cfg(feature = "local-runtime")]
+pub(crate) mod ui;
+use docker::Docker;
+#[cfg(test)]
+mod tests;
+
+const FILE: &str = "lifecycle.json";
+const LIMIT: u64 = 64 * 1024;
+const VERSION: u32 = 1;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn random() -> Result<u64, Code> {
+    getrandom::u64()
+        .map_err(|_| Code::Unavailable)
+        .and_then(|v| {
+            if v == 0 {
+                Err(Code::Unavailable)
+            } else {
+                Ok(v)
+            }
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
+enum Action {
+    #[cfg(feature = "local-runtime")]
+    Files {
+        op: transfer::Files,
+    },
+    Refresh,
+    Create {
+        id: u64,
+        name: Workspace,
+        template: Template,
+    },
+    Stop {
+        id: u64,
+    },
+    Remove {
+        id: u64,
+    },
+    Preview {
+        id: u64,
+    },
+    Purge {
+        id: u64,
+        confirm: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Phase {
+    Creating,
+    Allocated,
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Deleting,
+    Retained,
+    Purging,
+    Purged,
+    Failed,
+    Oom,
+    Missing,
+    Restarted,
+    CleanupRequired,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    id: u64,
+    name: Workspace,
+    nonce: u64,
+    image: String,
+    network: NetworkProfile,
+    template: Template,
+    created: u64,
+    phase: Phase,
+    container: Option<String>,
+    started: Option<String>,
+    operation: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event {
+    seq: u64,
+    operation: u64,
+    id: u64,
+    at: u64,
+    phase: Phase,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Book {
+    version: u32,
+    owner: u32,
+    context: String,
+    generation: u64,
+    seq: u64,
+    items: Vec<Resource>,
+    events: Vec<Event>,
+}
+
+impl Book {
+    fn get(&self, id: u64) -> Result<&Resource, Code> {
+        self.items.iter().find(|r| r.id == id).ok_or(Code::Conflict)
+    }
+    fn current(&mut self, id: u64) -> Result<&mut Resource, Code> {
+        self.items
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or(Code::Conflict)
+    }
+    fn validate(&self, owner: u32) -> Result<(), Code> {
+        if self.version != VERSION {
+            return Err(Code::Incompatible);
+        }
+        if self.owner != owner {
+            return Err(Code::Denied);
+        }
+        if self.generation == 0
+            || self.items.len() > 64
+            || self.events.len() > 12
+            || self.events.last().map_or(0, |e| e.seq) != self.seq
+            || self
+                .events
+                .windows(2)
+                .any(|w| w[0].seq.checked_add(1) != Some(w[1].seq))
+        {
+            return Err(Code::InvalidState);
+        }
+        for (i, r) in self.items.iter().enumerate() {
+            if r.id == 0
+                || r.nonce == 0
+                || r.image != r.template.config()
+                || r.created == 0
+                || r.operation == 0
+                || r.operation > self.seq
+                || r.container
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                || self.items[..i]
+                    .iter()
+                    .any(|old| old.id == r.id || (old.name == r.name && old.active() && r.active()))
+            {
+                return Err(Code::InvalidState);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Resource {
+    fn active(&self) -> bool {
+        !matches!(self.phase, Phase::Retained | Phase::Purging | Phase::Purged)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Observed {
+    Absent,
+    Created,
+    Unhealthy,
+    Running(String),
+    Exited { oom: bool, success: bool },
+}
+
+/// Every lookup verifies the full owner tuple before returning a resource.
+/// Unavailable targets and foreign resources are never reported as absent.
+trait Engine {
+    #[cfg(feature = "local-runtime")]
+    fn transfer(&self, _: &Resource, _: bool, _: &str) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    fn context(&self) -> Result<String, Code>;
+    fn volume(&self, r: &Resource) -> Result<bool, Code>;
+    fn allocate(&mut self, r: &Resource) -> Result<(), Code>;
+    fn create(&mut self, r: &Resource) -> Result<String, Code>;
+    fn observe(&self, r: &Resource) -> Result<Observed, Code>;
+    fn start(&mut self, r: &Resource) -> Result<(), Code>;
+    fn stop(&mut self, r: &Resource) -> Result<(), Code>;
+    fn remove(&mut self, r: &Resource) -> Result<(), Code>;
+    fn purge(&mut self, r: &Resource) -> Result<(), Code>;
+}
+
+type Publisher = Box<dyn Fn(&Book)>;
+
+struct Runtime<E> {
+    store: Store,
+    book: Book,
+    engine: E,
+    confirmation: Option<(u64, u64, u64)>,
+    publish: Option<Publisher>,
+    #[cfg(feature = "local-runtime")]
+    review: Option<transfer::Review>,
+    stalled: bool,
+}
+
+impl<E: Engine> Runtime<E> {
+    fn open(path: &Path, engine: E) -> Result<Self, Code> {
+        let store = Store::open(path)?;
+        let context = engine.context()?;
+        let book = match store
+            .read_bounded(FILE, LIMIT)
+            .map_err(|_| Code::InvalidState)?
+        {
+            Some(data) => {
+                if !crate::domain::is_object(&data) {
+                    return Err(Code::InvalidState);
+                }
+                serde_json::from_slice(&data).map_err(|_| Code::InvalidState)?
+            }
+            None => Book {
+                version: VERSION,
+                owner: store.owner,
+                context: context.clone(),
+                generation: random()?,
+                seq: 0,
+                items: vec![],
+                events: vec![],
+            },
+        };
+        book.validate(store.owner)?;
+        if book.context != context {
+            return Err(Code::Denied);
+        }
+        Ok(Self {
+            store,
+            book,
+            engine,
+            confirmation: None,
+            publish: None,
+            #[cfg(feature = "local-runtime")]
+            review: None,
+            stalled: false,
+        })
+    }
+    fn record(&mut self, id: u64, phase: Phase) -> Result<(), Code> {
+        // A failed rename or sync can leave the durable outcome unknown. Never
+        // run recovery from the in-memory copy until the journal is reopened.
+        if self.stalled {
+            return Err(Code::InvalidState);
+        }
+        self.stalled = true;
+        let seq = self.book.seq.checked_add(1).ok_or(Code::InvalidState)?;
+        let r = self.book.current(id)?;
+        if matches!(
+            phase,
+            Phase::Creating | Phase::Stopping | Phase::Deleting | Phase::Purging
+        ) {
+            r.operation = seq;
+        }
+        r.phase = phase;
+        let operation = r.operation;
+        self.book.seq = seq;
+        self.book.events.push(Event {
+            seq,
+            operation,
+            id,
+            at: now(),
+            phase,
+        });
+        if self.book.events.len() > 12 {
+            self.book.events.remove(0);
+        }
+        self.book.validate(self.store.owner)?;
+        self.store.write_json(FILE, &self.book, LIMIT)?;
+        self.stalled = false;
+        if let Some(show) = &self.publish {
+            show(&self.book)
+        }
+        Ok(())
+    }
+    fn check(&self) -> Result<(), Code> {
+        if self.stalled {
+            return Err(Code::InvalidState);
+        }
+        if self.engine.context()? != self.book.context {
+            return Err(Code::Denied);
+        }
+        Ok(())
+    }
+    fn preview(&mut self, id: u64) -> Result<u64, Code> {
+        self.check()?;
+        let r = self.book.get(id)?;
+        if r.phase != Phase::Retained
+            || !self.engine.volume(r)?
+            || self.engine.observe(r)? != Observed::Absent
+        {
+            return Err(Code::Denied);
+        }
+        let token = random()?;
+        self.confirmation = Some((id, token, now()));
+        Ok(token)
+    }
+    fn apply(&mut self, action: Action) -> Result<(), Code> {
+        #[cfg(feature = "local-runtime")]
+        {
+            self.review = None;
+        }
+        let previous = self.confirmation.take();
+        self.check()?;
+        match action {
+            #[cfg(feature = "local-runtime")]
+            Action::Files { .. } => Err(Code::Denied),
+            Action::Refresh => {
+                for r in self.book.items.clone() {
+                    if r.phase != Phase::Purged {
+                        self.reconcile(r.id)?;
+                    }
+                }
+                Ok(())
+            }
+            Action::Create { id, name, template } => {
+                if let Ok(old) = self.book.get(id) {
+                    return if old.name == name && old.template == template {
+                        Ok(())
+                    } else {
+                        Err(Code::Conflict)
+                    };
+                }
+                if id == 0
+                    || self.book.items.len() >= 64
+                    || self
+                        .book
+                        .items
+                        .iter()
+                        .filter(|r| r.phase != Phase::Purged)
+                        .count()
+                        >= 12
+                    || self.book.items.iter().any(|r| r.name == name && r.active())
+                {
+                    return Err(Code::Conflict);
+                }
+                self.book.items.push(Resource {
+                    id,
+                    name,
+                    nonce: random()?,
+                    image: template.config().into(),
+                    network: NetworkProfile::Offline,
+                    template,
+                    created: now(),
+                    phase: Phase::Creating,
+                    container: None,
+                    started: None,
+                    operation: 0,
+                });
+                self.record(id, Phase::Creating)?;
+                if let Err(err) = self.provision(id) {
+                    // Leave ambiguous objects intact. Reconcile from the durable intent.
+                    if !self.stalled {
+                        self.reconcile(id)?;
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Action::Stop { id } => {
+                let phase = self.book.get(id)?.phase;
+                if matches!(phase, Phase::Stopped | Phase::Retained | Phase::Purged) {
+                    return Ok(());
+                }
+                if !matches!(phase, Phase::Running | Phase::Restarted | Phase::Stopping) {
+                    return Err(Code::Conflict);
+                }
+                self.record(id, Phase::Stopping)?;
+                self.reconcile(id)
+            }
+            Action::Remove { id } => {
+                match self.book.get(id)?.phase {
+                    Phase::Retained | Phase::Purged => return Ok(()),
+                    Phase::Stopped
+                    | Phase::Failed
+                    | Phase::Missing
+                    | Phase::Oom
+                    | Phase::Deleting
+                    | Phase::CleanupRequired => {}
+                    _ => return Err(Code::Conflict),
+                }
+                self.record(id, Phase::Deleting)?;
+                self.reconcile(id)
+            }
+            Action::Preview { id } => self.preview(id).map(|_| ()),
+            Action::Purge { id, confirm } => {
+                let Some((expected, token, at)) = previous else {
+                    return Err(Code::Denied);
+                };
+                let r = self.book.get(id)?;
+                if id != expected
+                    || confirm != token
+                    || now().checked_sub(at).is_none_or(|age| age > 30_000)
+                    || r.phase != Phase::Retained
+                    || self.engine.observe(r)? != Observed::Absent
+                    || !self.engine.volume(r)?
+                {
+                    return Err(Code::Denied);
+                }
+                self.record(id, Phase::Purging)?;
+                self.check()?;
+                self.engine.purge(self.book.get(id)?)?;
+                self.reconcile(id)
+            }
+        }
+    }
+    fn provision(&mut self, id: u64) -> Result<(), Code> {
+        let r = self.book.get(id)?;
+        if self.engine.volume(r)? || self.engine.observe(r)? != Observed::Absent {
+            return Err(Code::Conflict);
+        }
+        self.engine.allocate(r)?;
+        self.record(id, Phase::Allocated)?;
+        let container = self.engine.create(self.book.get(id)?)?;
+        self.book.current(id)?.container = Some(container);
+        self.record(id, Phase::Starting)?;
+        self.engine.start(self.book.get(id)?)?;
+        self.reconcile(id)?;
+        if self.book.get(id)?.phase != Phase::Running {
+            return Err(Code::Unavailable);
+        }
+        Ok(())
+    }
+    fn reconcile(&mut self, id: u64) -> Result<(), Code> {
+        let r = self.book.get(id)?.clone();
+        let volume = self.engine.volume(&r)?;
+        if matches!(r.phase, Phase::Retained | Phase::Purging) {
+            // Never replay a destructive workspace deletion after a crash.
+            let phase = if volume {
+                Phase::Retained
+            } else if r.phase == Phase::Purging {
+                Phase::Purged
+            } else {
+                return Err(Code::InvalidState);
+            };
+            return if phase == r.phase {
+                Ok(())
+            } else {
+                self.record(id, phase)
+            };
+        }
+        let mut seen = self.engine.observe(&r)?;
+        if seen == Observed::Unhealthy {
+            self.engine.stop(&r)?;
+            self.engine.remove(&r)?;
+            if self.engine.observe(&r)? != Observed::Absent {
+                return Err(Code::Unavailable);
+            }
+            self.record(id, Phase::Retained)?;
+            return Err(Code::Unavailable);
+        }
+        if let Observed::Running(started) = &seen
+            && (r.phase == Phase::Deleting
+                || (r.phase == Phase::Stopping && r.started.as_ref() != Some(started)))
+        {
+            self.book.current(id)?.started = Some(started.clone());
+            self.record(id, Phase::Restarted)?;
+            return Err(Code::Conflict);
+        }
+        if r.phase == Phase::Stopping && matches!(seen, Observed::Running(_)) {
+            self.engine.stop(&r)?;
+            seen = self.engine.observe(&r)?;
+        }
+        if r.phase == Phase::Deleting
+            || (seen == Observed::Created && matches!(r.phase, Phase::Allocated | Phase::Starting))
+        {
+            if seen != Observed::Absent {
+                self.engine.remove(&r)?;
+                if self.engine.observe(&r)? != Observed::Absent {
+                    return Err(Code::Unavailable);
+                }
+            }
+            return self.record(
+                id,
+                if volume {
+                    Phase::Retained
+                } else {
+                    Phase::Purged
+                },
+            );
+        }
+        let phase = match seen {
+            Observed::Absent
+                if matches!(
+                    r.phase,
+                    Phase::Creating | Phase::Allocated | Phase::Starting
+                ) =>
+            {
+                if volume {
+                    Phase::Retained
+                } else {
+                    Phase::Failed
+                }
+            }
+            Observed::Absent => Phase::Missing,
+            Observed::Unhealthy => return Err(Code::Unavailable),
+            Observed::Created => Phase::CleanupRequired,
+            Observed::Running(started) => {
+                if !volume {
+                    return Err(Code::Denied);
+                }
+                let changed = r.started.as_ref().is_some_and(|old| old != &started);
+                self.book.current(id)?.started = Some(started);
+                if changed || r.phase == Phase::Restarted {
+                    Phase::Restarted
+                } else {
+                    Phase::Running
+                }
+            }
+            Observed::Exited { oom: true, .. } => Phase::Oom,
+            Observed::Exited { success: false, .. } => Phase::Failed,
+            Observed::Exited { .. } => Phase::Stopped,
+        };
+        if phase != r.phase {
+            self.record(id, phase)?
+        }
+        Ok(())
+    }
+}

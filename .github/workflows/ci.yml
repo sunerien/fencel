@@ -49,10 +49,11 @@ jobs:
       - name: Use the pinned Rust toolchain
         run: rustc --version
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --all-features --all-targets -- -D warnings
       - name: Check ADR fixtures without Docker
         run: python3 -I -B experiments/adr-0001/run.py
-      - run: cargo test --workspace --locked
+      - name: Test the workspace including local transfers without Docker
+        run: cargo test --workspace --locked --all-features
       - run: cargo build --workspace --locked
 
   runtime:
@@ -63,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test image contracts
+      - name: Test image and file transfer contracts
         run: python3 -I -B -m unittest discover -s runtime
       - name: Install verified Trivy
         working-directory: ${{ runner.temp }}

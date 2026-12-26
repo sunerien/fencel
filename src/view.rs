@@ -119,7 +119,7 @@ fn failure(code: Code) -> (&'static str, &'static str) {
     }
 }
 
-fn header(ui: &mut Ui<'_>) {
+pub(crate) fn header(ui: &mut Ui<'_>, mode: &str) {
     ui.row()
         .w_fill()
         .p(18)
@@ -136,14 +136,14 @@ fn header(ui: &mut Ui<'_>) {
                     .text_size(22)
                     .text_color(Color::hex(0xffffff));
             });
-            ui.text("MOCK MODE")
+            ui.text(mode)
                 .mono()
                 .font_bold()
                 .text_color(Color::hex(0xffda93));
         });
 }
 
-fn panel(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
+pub(crate) fn panel(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
     ui.column()
         .w_fill()
         .bg(Color::hex(0xffffff))
@@ -370,7 +370,7 @@ impl App for Dashboard {
             }
         }
         ui.column().fill().bg(Color::hex(0xf4f7f6)).children(|ui| {
-            header(ui);
+            header(ui, "MOCK MODE");
             ui.scroll().fill().children(|ui| {
                 ui.column()
                     .w_fill()

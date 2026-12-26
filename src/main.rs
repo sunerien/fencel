@@ -23,6 +23,10 @@ fn launch() -> std::io::Result<std::process::ExitStatus> {
 
 fn main() -> ExitCode {
     let connection = match std::env::args_os().nth(1) {
+        #[cfg(feature = "local-runtime")]
+        Some(arg) if arg == "--local" => return local::ui::launch(),
+        #[cfg(feature = "local-runtime")]
+        Some(arg) if arg == "--local-view" => return local::ui::view(),
         Some(arg) if arg == "--view" => ipc::Client::inherited(),
         Some(_) => return ExitCode::FAILURE,
         None => match launch() {
@@ -45,3 +49,6 @@ fn main() -> ExitCode {
         Err(_) => ExitCode::FAILURE,
     }
 }
+
+#[cfg(any(test, feature = "local-runtime"))]
+mod local;

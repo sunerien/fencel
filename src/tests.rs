@@ -2,14 +2,14 @@ use super::*;
 use cpui::{App, Context, Offscreen};
 use std::process::Command;
 
-fn visible(ctx: &Context, name: &str) -> bool {
+pub(crate) fn visible(ctx: &Context, name: &str) -> bool {
     ctx.accessibility()
         .nodes
         .iter()
         .any(|(_, n)| n.value() == Some(name) || n.label() == Some(name))
 }
 
-fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut impl App, name: &str) {
+pub(crate) fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut impl App, name: &str) {
     let rect = ctx
         .accessibility()
         .nodes
