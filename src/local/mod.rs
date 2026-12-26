@@ -1,4 +1,6 @@
 //! Opt-in local lifecycle. The controller owns the engine and durable state.
+#[cfg(feature = "local-runtime")]
+mod transfer;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
     store::Store,
@@ -42,6 +44,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Files {
+        op: transfer::Files,
+    },
     Refresh,
     Create {
         id: u64,
@@ -188,6 +194,10 @@ enum Observed {
 /// Every lookup verifies the full owner tuple before returning a resource.
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
+    #[cfg(feature = "local-runtime")]
+    fn transfer(&self, _: &Resource, _: bool, _: &str) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
     fn context(&self) -> Result<String, Code>;
     fn volume(&self, r: &Resource) -> Result<bool, Code>;
     fn allocate(&mut self, r: &Resource) -> Result<(), Code>;
@@ -207,6 +217,8 @@ struct Runtime<E> {
     engine: E,
     confirmation: Option<(u64, u64, u64)>,
     publish: Option<Publisher>,
+    #[cfg(feature = "local-runtime")]
+    review: Option<transfer::Review>,
     stalled: bool,
 }
 
@@ -244,6 +256,8 @@ impl<E: Engine> Runtime<E> {
             engine,
             confirmation: None,
             publish: None,
+            #[cfg(feature = "local-runtime")]
+            review: None,
             stalled: false,
         })
     }
@@ -306,9 +320,15 @@ impl<E: Engine> Runtime<E> {
         Ok(token)
     }
     fn apply(&mut self, action: Action) -> Result<(), Code> {
+        #[cfg(feature = "local-runtime")]
+        {
+            self.review = None;
+        }
         let previous = self.confirmation.take();
         self.check()?;
         match action {
+            #[cfg(feature = "local-runtime")]
+            Action::Files { .. } => Err(Code::Denied),
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {

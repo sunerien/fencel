@@ -3,8 +3,9 @@
 The default [GUI Alpha](gui-alpha.md) stays in mock mode. This opt-in build
 uses an explicitly selected Linux ARM64 Docker Engine and a verified local
 image to run a fixed offline readiness task. It exercises the lifecycle
-in [issue #7](https://github.com/sunerien/fencel/issues/7). Desktop access,
-user commands, file transfers, model calls and credentials remain disabled.
+in [issue #7](https://github.com/sunerien/fencel/issues/7).
+[Reviewed file transfers](workspace-transfers.md) are available. Desktop access,
+user commands, model calls and credentials remain disabled.
 
 ## Launch
 
@@ -36,7 +37,7 @@ never pulls an image or resolves a tag.
    it. **Refresh** reconciles the selected engine with the local journal.
 3. **Remove compute · Keep files** removes a stopped container by its full
    ID. The retained volume keeps its own ID. Reusing a slot creates a new
-   empty workspace. A recovery and export UI is still pending.
+   empty workspace. Use **Files & export** on the retained ID to recover results.
 4. **Review deletion** requests a one-use preview for that retained volume.
    **Keep files** cancels it. **Confirm permanent deletion** expires after
    30 seconds. The controller rechecks ownership before removing the exact
@@ -71,8 +72,9 @@ establish current runtime state on a disconnected target.
   journal repair. Unknown schema versions are rejected without rewriting.
 - This first schema keeps 12 recent events, at most 12 outstanding resources
   and 64 total creation IDs including tombstones. Larger histories, schema
-  upgrades and volume quotas need further work. No untrusted projects are
-  accepted. The unsigned view has no production OS isolation. See the
+  upgrades and volume quotas need further work. Imported projects are data
+  only. No user code executes. The unsigned view has no production OS
+  isolation. See the
   [security policy](security-v1.md) before expanding the workload.
 
 ## Local checks
@@ -83,7 +85,7 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 ```
 
 With the explicit environment above and the development image available,
-run the two opt-in tests against disposable resources.
+run the two lifecycle tests against disposable resources.
 
 ```sh
 cargo test --locked --offline --features local-runtime local::tests::live_ -- --ignored --nocapture

@@ -1,4 +1,5 @@
 //! One inherited private channel for the local development view. No listeners.
+use super::transfer::{Failure, Files, Grant, Page};
 use super::*;
 use crate::{
     ipc,
@@ -32,6 +33,7 @@ pub(super) struct Snapshot {
     confirm: Option<(u64, u64)>,
     pub(super) error: Option<Code>,
     done: bool,
+    file: Option<Page>,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Row {
@@ -91,6 +93,12 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if let Action::Files { op } = req.action
+        && req.generation == run.book.generation
+        && req.after == run.book.seq
+    {
+        return transfer_reply(socket, run, req, op);
+    }
     let progress = socket.try_clone()?;
     run.publish = Some(Box::new(move |book| {
         // A detached view cannot cancel an accepted operation.
@@ -175,6 +183,9 @@ pub(super) struct Client {
     request: u64,
     pub(super) state: Snapshot,
     pending: bool,
+    transfer: bool,
+    cancelled: bool,
+    hidden: bool,
     clock: Instant,
     template: Template,
     name: Workspace,
@@ -191,6 +202,9 @@ impl Client {
             request: 0,
             state: Snapshot::default(),
             pending: false,
+            transfer: false,
+            cancelled: false,
+            hidden: false,
             clock: Instant::now(),
             template: Template::Dev,
             name: Workspace::Studio,
@@ -200,6 +214,11 @@ impl Client {
         if self.pending {
             return Err(Code::Conflict);
         }
+        self.transfer = matches!(action, Action::Files { .. });
+        if self.transfer {
+            self.hidden = false;
+        }
+        self.cancelled = false;
         self.request += 1;
         let req = Request {
             version: VERSION,
@@ -235,12 +254,44 @@ impl Client {
             self.state = msg;
             self.clock = Instant::now();
         }
-        if self.pending && self.clock.elapsed() > Duration::from_secs(45) {
+        if self.pending
+            && self.clock.elapsed() > Duration::from_secs(if self.transfer { 180 } else { 45 })
+        {
             return Err(Code::Unavailable);
         }
         Ok(())
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if self.transfer && self.pending {
+            ui.heading("Preparing files");
+            if let Some(count) = self.state.file.as_ref().and_then(|p| p.progress) {
+                ui.text(format!("{count} entries processed"));
+            }
+            if self.cancelled {
+                ui.text("Cancellation requested");
+            } else if ui.button("Cancel transfer").outline().clicked() {
+                self.cancelled = ipc::send(
+                    &self.socket,
+                    &Request {
+                        version: VERSION,
+                        grant: self.grant,
+                        request: self.request,
+                        generation: self.state.generation,
+                        after: self.state.seq,
+                        action: Action::Files { op: Files::Cancel },
+                    },
+                )
+                .is_ok();
+            }
+            return None;
+        }
+        if !self.pending
+            && self.state.error.is_none()
+            && let Some(page) = &self.state.file
+        {
+            return files_panel(ui, page);
+        }
+
         let mut action = None;
         ui.row()
             .w_fill()
@@ -331,6 +382,23 @@ impl Client {
             });
             panel(ui, |ui| {
                 ui.heading("Workspaces");
+                if !self.state.rows.is_empty() && !self.pending {
+                    if ui
+                        .button(if self.hidden {
+                            "Include dotfiles · On"
+                        } else {
+                            "Include dotfiles · Off"
+                        })
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        self.hidden = !self.hidden
+                    }
+                    ui.text("2 MiB per file · 16 MiB total · 2,048 entries")
+                        .text_sm()
+                        .muted();
+                }
                 if self.state.rows.is_empty() {
                     ui.text("No workspaces yet.").muted();
                 }
@@ -346,6 +414,31 @@ impl Client {
                     ui.text(format!("{id:016x}")).mono().text_sm();
                     if self.pending {
                         continue;
+                    }
+                    if matches!(
+                        row.phase,
+                        Phase::Running | Phase::Restarted | Phase::Stopped | Phase::Retained
+                    ) {
+                        ui.row().gap(6).children(|ui| {
+                            if row.phase != Phase::Retained
+                                && ui.button("Import folder").small().outline().clicked()
+                            {
+                                action = Some(Action::Files {
+                                    op: Files::Import {
+                                        id,
+                                        hidden: self.hidden,
+                                    },
+                                })
+                            }
+                            if ui.button("Files & export").small().outline().clicked() {
+                                action = Some(Action::Files {
+                                    op: Files::Browse {
+                                        id,
+                                        hidden: self.hidden,
+                                    },
+                                })
+                            }
+                        });
                     }
                     match row.phase {
                         Phase::Running | Phase::Restarted => {
@@ -455,5 +548,275 @@ pub(crate) fn view() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn files_panel(ui: &mut Ui<'_>, page: &Page) -> Option<Action> {
+    let token = page.token;
+    let mut choice = None;
+    ui.row()
+        .w_fill()
+        .justify_between()
+        .items_center()
+        .children(|ui| {
+            ui.heading(if page.complete {
+                "Transfer complete"
+            } else if page.import {
+                "Import preview"
+            } else {
+                "Workspace files"
+            });
+            if ui
+                .button(if page.complete || page.error.is_some() {
+                    "Back to sandboxes"
+                } else {
+                    "Cancel"
+                })
+                .outline()
+                .clicked()
+            {
+                choice = Some(Action::Refresh)
+            }
+        });
+    if let Some(error) = page.error {
+        let hint = match error {
+            Failure::Rejected => {
+                "Transfer refused. Check file types, access, reserved names and size limits."
+            }
+            Failure::Conflict => {
+                "Target already exists. No files were overwritten. Use a new folder or workspace."
+            }
+            Failure::Expired => "The selection expired. Start a new preview.",
+            Failure::Unavailable => {
+                "Check the local engine and volume owner, then start a new preview."
+            }
+            Failure::UnknownOutcome => {
+                "Publication unconfirmed. Inspect the destination before retrying."
+            }
+            Failure::Cancelled => "Transfer cancelled. No files were published.",
+        };
+        ui.text(hint);
+        return choice;
+    }
+    let files = if page.files == 1 { "file" } else { "files" };
+    let bytes = if page.bytes == 1 { "byte" } else { "bytes" };
+    ui.text(format!(
+        "{} {files}   /   {} {bytes}   /   {} skipped",
+        page.files, page.bytes, page.skipped
+    ))
+    .mono()
+    .text_sm();
+    if page.import {
+        ui.text(format!(
+            "This Mac · {}   →   Linux · /workspace/project",
+            page.folder
+        ));
+    } else if page.folder.is_empty() {
+        ui.text("Linux · /workspace   →   This Mac · Choose a folder");
+    } else {
+        ui.text(format!(
+            "Linux · /workspace   →   This Mac · {}/{}",
+            page.folder, page.target
+        ));
+    }
+    if page.complete {
+        return choice;
+    }
+    if page.conflict {
+        ui.text("The destination exists. Keep it and export a separate copy.");
+        if ui.button("Save separate copy").primary().clicked() {
+            choice = Some(Action::Files {
+                op: Files::Commit {
+                    token,
+                    save_copy: true,
+                },
+            });
+        }
+        return choice;
+    }
+    ui.row().w_fill().gap(14).items_stretch().children(|ui| {
+        panel(ui, |ui| {
+            if page.count == 0 {
+                ui.text("Empty folder").muted();
+            }
+            let start = page.index / transfer::PAGE * transfer::PAGE;
+            for (n, name) in page.names.iter().enumerate() {
+                let index = start + n;
+                let button = ui.button(name).small();
+                if (if index == page.index {
+                    button.primary()
+                } else {
+                    button.outline()
+                })
+                .clicked()
+                {
+                    choice = Some(Action::Files {
+                        op: Files::Select { token, index },
+                    })
+                }
+            }
+            ui.row().gap(8).children(|ui| {
+                if start > 0 && ui.button("Previous").small().clicked() {
+                    choice = Some(Action::Files {
+                        op: Files::Select {
+                            token,
+                            index: start - 1,
+                        },
+                    })
+                }
+                if start + transfer::PAGE < page.count && ui.button("Next").small().clicked() {
+                    choice = Some(Action::Files {
+                        op: Files::Select {
+                            token,
+                            index: start + transfer::PAGE,
+                        },
+                    })
+                }
+            });
+        });
+        panel(ui, |ui| {
+            ui.text("Plain text preview").font_semibold();
+            ui.text(&page.selected).text_sm().muted();
+            ui.text(&page.text).mono().text_sm();
+        });
+    });
+    if page.files > 0 {
+        let label = if page.import {
+            "Confirm import"
+        } else if page.folder.is_empty() {
+            "Choose destination"
+        } else {
+            "Confirm export"
+        };
+        if ui.button(label).primary().clicked() {
+            let op = if !page.import && page.folder.is_empty() {
+                Files::Destination { token }
+            } else {
+                Files::Commit {
+                    token,
+                    save_copy: false,
+                }
+            };
+            choice = Some(Action::Files { op })
+        }
+    }
+    choice
+}
+
+fn transfer_reply<E: Engine>(
+    socket: &UnixDatagram,
+    run: &mut Runtime<E>,
+    req: Request,
+    op: Files,
+) -> io::Result<()> {
+    let mut response = Snapshot {
+        request: req.request,
+        generation: req.generation,
+        seq: req.after,
+        ..Default::default()
+    };
+    let timeout = socket.read_timeout()?;
+    socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let mut pulse = |count| {
+        response.file = Some(Page {
+            progress: Some(count),
+            ..Default::default()
+        });
+        ipc::send(socket, &response).map_err(|_| Failure::Cancelled)?;
+        let mut buf = [0; crate::control::MAX_FRAME + 1];
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                if let Ok(cancel) = serde_json::from_slice::<Request>(&buf[..n])
+                    && cancel.grant == req.grant
+                    && cancel.version == VERSION
+                    && cancel.request == req.request
+                    && cancel.generation == req.generation
+                    && cancel.after == req.after
+                    && matches!(cancel.action, Action::Files { op: Files::Cancel })
+                {
+                    return Err(Failure::Cancelled);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(Failure::Cancelled),
+        }
+        Ok(())
+    };
+    let page = run.files(op, &mut pulse, Grant::pick);
+    socket.set_read_timeout(timeout)?;
+    response.file = Some(page.unwrap_or_else(|e| Page {
+        error: Some(e),
+        ..Default::default()
+    }));
+    response.done = true;
+    ipc::send(socket, &response)
+}
+
+#[cfg(test)]
+pub(super) fn check_cancel(run: &mut Runtime<Docker>, id: u64) {
+    let (server, view) = UnixDatagram::pair().unwrap();
+    let mut last = 0;
+    let mut client = Client::new(view).unwrap();
+    client.grant = 123;
+    client.state = Snapshot::at(&run.book, 0);
+    client
+        .send(Action::Files {
+            op: Files::Browse { id, hidden: false },
+        })
+        .unwrap();
+    ipc::send(
+        &client.socket,
+        &Request {
+            version: VERSION,
+            grant: 123,
+            request: 1,
+            generation: run.book.generation,
+            after: run.book.seq,
+            action: Action::Files { op: Files::Cancel },
+        },
+    )
+    .unwrap();
+    serve(&server, run, 123, &mut last).unwrap();
+    client.receive().unwrap();
+    assert_eq!(
+        client.state.file.as_ref().unwrap().error,
+        Some(Failure::Cancelled)
+    );
+    assert!(run.review.is_none());
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use crate::tests::{click, visible};
+    #[test]
+    fn file_review_keeps_markup_inert_and_requires_a_destination() {
+        let (view, server) = UnixDatagram::pair().unwrap();
+        let mut client = Client::new(view).unwrap();
+        let mut ctx = cpui::Context::new(theme());
+        let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+        client.state.file = Some(Page {
+            token: 99,
+            files: 1,
+            count: 1,
+            names: vec!["index.html".into()],
+            text: "<html>inert</html>".into(),
+            ..Default::default()
+        });
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, "1 file   /   0 bytes   /   0 skipped"));
+        assert!(visible(&ctx, "<html>inert</html>"));
+        assert!(!visible(&ctx, "Confirm export"));
+        click(&mut ctx, &mut target, &mut client, "Choose destination");
+        assert_eq!(
+            ipc::receive::<Request>(&server).unwrap().action,
+            Action::Files {
+                op: Files::Destination { token: 99 }
+            }
+        );
     }
 }

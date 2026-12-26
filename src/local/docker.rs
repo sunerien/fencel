@@ -206,6 +206,55 @@ impl Docker {
 }
 
 impl Engine for Docker {
+    #[cfg(feature = "local-runtime")]
+    fn transfer(&self, r: &Resource, write: bool, option: &str) -> Result<Command, Code> {
+        self.context()?;
+        if !self.volume(r)? || r.image != r.template.config() {
+            return Err(Code::Denied);
+        }
+        let mount = format!(
+            "type=volume,source={},destination=/workspace,volume-nocopy{}",
+            r.volume_name(),
+            if write { "" } else { ",readonly" }
+        );
+        let mut cmd = Command::new(&self.binary);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "--host",
+            &self.socket,
+            "run",
+            "-i",
+            "--rm",
+            "--pull=never",
+            "--platform=linux/arm64",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--memory=512m",
+            "--cpus=1",
+            "--pids-limit=64",
+            "--log-driver=none",
+            "--user=10001:10001",
+            "--label",
+            &format!("dev.fencel.transfer={}", self.label(r)),
+            "--mount",
+            &mount,
+            &r.image,
+            "python3",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            transfer::WORKER,
+            if write { "write" } else { "scan" },
+            "/workspace",
+            "guest",
+            "guest",
+            option,
+        ]);
+        Ok(cmd)
+    }
     fn context(&self) -> Result<String, Code> {
         if self.identity()? != self.engine {
             return Err(Code::Denied);
