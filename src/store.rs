@@ -13,6 +13,20 @@ pub struct Store {
     directory: File,
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A duplicate descriptor can outlive us briefly during process startup.
+        // Release our lock explicitly instead of waiting for the last close.
+        let _ = self.directory.unlock();
+    }
+}
+
+fn unavailable(_operation: &str, _error: io::Error) -> Code {
+    #[cfg(test)]
+    eprintln!("Store::open {} failed ({:?})", _operation, _error.kind());
+    Code::Unavailable
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self, Code> {
         let owner = rustix::process::geteuid().as_raw();
@@ -20,10 +34,12 @@ impl Store {
             return Err(Code::Denied);
         }
         match fs::DirBuilder::new().mode(0o700).create(root) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(Code::Unavailable),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(unavailable("mkdir", e));
+            }
             _ => {}
         }
-        let meta = fs::symlink_metadata(root).map_err(|_| Code::Unavailable)?;
+        let meta = fs::symlink_metadata(root).map_err(|e| unavailable("metadata", e))?;
         if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
             return Err(Code::Denied);
         }
@@ -35,7 +51,8 @@ impl Store {
             )
             .map_err(|_| Code::Denied)?,
         );
-        lock.try_lock().map_err(|_| Code::Unavailable)?;
+        lock.try_lock()
+            .map_err(|e| unavailable("directory lock", e.into()))?;
         Ok(Self {
             owner,
             root: root.to_owned(),
@@ -147,6 +164,23 @@ impl Store {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn directory_lock_follows_the_store_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let store = Store::open(&path).unwrap();
+        // Model a descriptor temporarily held across process creation.
+        let inherited = store.directory.try_clone().unwrap();
+        assert!(matches!(Store::open(&path), Err(Code::Unavailable)));
+        drop(store);
+
+        let reopened = Store::open(&path).expect("a dropped store must release its lock");
+        drop(inherited);
+        assert!(matches!(Store::open(&path), Err(Code::Unavailable)));
+        drop(reopened);
+        Store::open(&path).unwrap();
+    }
 
     #[test]
     fn settings_recovery_preserves_unknown_and_corrupt_files() {
