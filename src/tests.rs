@@ -59,12 +59,24 @@ fn desktop_round_trip() {
             &format!("Controller v{}", env!("CARGO_PKG_VERSION"))
         ));
         if phase == "first" || phase == "live" {
+            assert!(visible(&ctx, "Development"));
+            assert!(visible(&ctx, "Claude Code"));
+            if phase == "live" {
+                click(&mut ctx, &mut target, &mut app, "Claude Code");
+                assert!(visible(&ctx, "Claude Code 2.1.358"));
+            }
             click(&mut ctx, &mut target, &mut app, "Create sample");
             assert!(visible(&ctx, "Create accepted"));
             if phase == "first" {
                 return;
             }
-            for _ in 0..40 {
+            click(&mut ctx, &mut target, &mut app, "Cancel pull");
+            assert!(visible(&ctx, "Cancelled"));
+            assert!(visible(&ctx, "Staging reservation released"));
+            assert!(!visible(&ctx, "Model ready"));
+            click(&mut ctx, &mut target, &mut app, "Retry pull");
+            assert!(visible(&ctx, "Operation #2"));
+            for _ in 0..80 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 ctx.frame(&mut target, &mut app);
                 if visible(&ctx, "Model ready") {
@@ -74,6 +86,9 @@ fn desktop_round_trip() {
         }
         assert!(visible(&ctx, "Model ready"));
         assert!(visible(&ctx, "Workspace prepared"));
+        for stage in ["Download", "Verification", "Extraction", "Startup"] {
+            assert!(visible(&ctx, stage));
+        }
         assert!(!visible(&ctx, "Create sample"));
         click(&mut ctx, &mut target, &mut app, "Refresh");
         assert!(visible(&ctx, "Model ready"));
@@ -93,7 +108,7 @@ fn desktop_round_trip() {
         let store = store::Store::open(&dir.path().join(name)).unwrap();
         let saved = store.load().unwrap().unwrap();
         assert_eq!(saved.operation().status, domain::Status::Ready);
-        assert_eq!(saved.events.len(), 3);
+        assert_eq!(saved.events.len(), 7);
     }
 }
 

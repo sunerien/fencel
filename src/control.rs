@@ -17,8 +17,20 @@ pub struct Peer {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
     Snapshot {},
-    Subscribe { after: u64 },
-    Create { workspace: Workspace },
+    Subscribe {
+        after: u64,
+    },
+    Create {
+        workspace: Workspace,
+        #[serde(default)]
+        template: Template,
+    },
+    CancelPull {
+        attempt: u64,
+    },
+    RetryPull {
+        attempt: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +46,7 @@ pub enum Capability {
     Snapshot,
     Subscribe,
     CreateMock,
+    ManageMockPull,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +82,7 @@ pub struct Report {
     pub events: Vec<Event>,
     pub watermark: u64,
     pub probe: Session,
+    pub pull: Option<Pull>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,16 +196,42 @@ impl Controller {
                 0
             }
             Action::Subscribe { after } => after,
-            Action::Create { workspace } => {
+            Action::CancelPull { attempt } | Action::RetryPull { attempt } => {
+                let existing = sandbox.as_mut().ok_or(Code::Conflict)?;
+                if matches!(action, Action::CancelPull { .. }) {
+                    existing.cancel(attempt)?;
+                } else {
+                    let pull = existing.pull.as_ref().ok_or(Code::Conflict)?;
+                    if !pull.template.supported(std::env::consts::ARCH) {
+                        return Err(Code::Incompatible);
+                    }
+                    existing.retry(attempt)?;
+                }
+                store.save(existing)?;
+                0
+            }
+            Action::Create {
+                workspace,
+                template,
+            } => {
+                if !template.supported(std::env::consts::ARCH) {
+                    return Err(Code::Incompatible);
+                }
                 if let Some(existing) = &sandbox {
-                    if workspace != existing.settings.workspace {
+                    if workspace != existing.settings.workspace
+                        || existing
+                            .pull
+                            .as_ref()
+                            .is_some_and(|p| p.template != template)
+                    {
                         return Err(Code::Conflict);
                     }
                 } else {
                     if workspace != settings.workspace {
                         return Err(Code::Conflict);
                     }
-                    let new = Sandbox::new(store.owner, settings);
+                    let mut new = Sandbox::new(store.owner, settings);
+                    new.select(template);
                     store.save(&new)?;
                     sandbox = Some(new);
                 }
@@ -199,6 +239,7 @@ impl Controller {
             }
         };
         self.committed = sandbox.as_ref().map(|s| s.settings);
+        let pull = sandbox.as_ref().and_then(|s| s.pull.clone());
         let operation = sandbox.as_ref().map(Sandbox::operation);
         let mut events = Vec::new();
         let effective = if let Some(existing) = sandbox {
@@ -207,8 +248,11 @@ impl Controller {
         } else {
             settings
         };
-        let watermark = events.len() as u64;
-        if after > watermark {
+        let watermark = events.last().map_or(0, |e| e.sequence);
+        if after > watermark
+            || (matches!(action, Action::Subscribe { .. })
+                && pull.as_ref().is_some_and(|p| after < p.offset))
+        {
             return Err(Code::SnapshotRequired);
         }
         events.retain(|e| e.sequence > after);
@@ -217,12 +261,14 @@ impl Controller {
                 Capability::Snapshot,
                 Capability::Subscribe,
                 Capability::CreateMock,
+                Capability::ManageMockPull,
             ],
             settings: effective,
             operation,
             events,
             watermark,
             probe: mock_model(),
+            pull,
         })
     }
 
@@ -239,12 +285,12 @@ impl Controller {
         if self.committed != Some(sandbox.settings) {
             return Err(Code::InvalidState);
         }
-        if sandbox.operation().status == Status::Ready {
+        if !sandbox.operation().status.pending() {
             return Ok(false);
         }
         sandbox.advance();
         store.save(&sandbox)?;
-        Ok(sandbox.operation().status != Status::Ready)
+        Ok(sandbox.operation().status.pending())
     }
 }
 #[cfg(test)]
@@ -277,6 +323,7 @@ mod tests {
         assert_eq!(initial.watermark, 0);
         assert!(initial.capabilities.contains(&Capability::CreateMock));
         let create = Action::Create {
+            template: Template::Dev,
             workspace: Workspace::Studio,
         };
         let first = call(&mut c, create);
@@ -287,6 +334,7 @@ mod tests {
             call(
                 &mut c,
                 Action::Create {
+                    template: Template::Dev,
                     workspace: Workspace::Scratch
                 }
             )
@@ -301,14 +349,57 @@ mod tests {
         let mut c = Controller::new(path).unwrap();
         let recovered = call(&mut c, Action::Snapshot {}).report.unwrap();
         assert_eq!(recovered.watermark, 2);
-        c.advance().unwrap();
-        let last = call(&mut c, Action::Subscribe { after: 2 }).report.unwrap();
-        assert_eq!(last.events.len(), 1);
+        while c.advance().unwrap() {}
+        let last = call(&mut c, Action::Subscribe { after: 2 });
+        assert_eq!(last.error_code, None);
+        let last = last.report.unwrap();
+        assert_eq!(last.events.len(), 5);
         assert_eq!(last.operation.unwrap().status, Status::Ready);
         assert_eq!(call(&mut c, create).operation_id, first.operation_id);
         assert_eq!(
             call(&mut c, Action::Subscribe { after: 100 }).error_code,
             Some(Code::SnapshotRequired)
+        );
+    }
+
+    #[test]
+    fn retry_discards_old_deltas_without_reusing_sequence_numbers() {
+        let (_dir, mut c) = fixture();
+        call(&mut c, Action::Snapshot {});
+        call(
+            &mut c,
+            Action::Create {
+                workspace: Workspace::Studio,
+                template: Template::Dev,
+            },
+        );
+        let cancelled = call(&mut c, Action::CancelPull { attempt: 1 })
+            .report
+            .unwrap();
+        let started = call(&mut c, Action::RetryPull { attempt: 1 })
+            .report
+            .unwrap();
+        assert_eq!(started.watermark, cancelled.watermark + 1);
+        assert_eq!(
+            call(&mut c, Action::Subscribe { after: 1 }).error_code,
+            Some(Code::SnapshotRequired)
+        );
+        assert_eq!(
+            call(&mut c, Action::Snapshot {}).report.unwrap().watermark,
+            started.watermark
+        );
+        let delta = call(
+            &mut c,
+            Action::Subscribe {
+                after: cancelled.watermark,
+            },
+        )
+        .report
+        .unwrap();
+        assert_eq!(delta.events[0].operation_id, 2);
+        assert_eq!(
+            call(&mut c, Action::CancelPull { attempt: 1 }).error_code,
+            Some(Code::Conflict)
         );
     }
 
@@ -354,6 +445,7 @@ mod tests {
         call(
             &mut c,
             Action::Create {
+                template: Template::Dev,
                 workspace: Workspace::Studio,
             },
         );

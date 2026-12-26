@@ -1,0 +1,16 @@
+{
+  "version": "0.1.0",
+  "platform": "linux/arm64",
+  "base": "public.ecr.aws/docker/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
+  "packages": "https://cdn.alpinelinux.org/v3.25/",
+  "tools": "Python 3.14.11 · Git 2.56.1 · ripgrep 16.0.0 · Tini 0.19.0",
+  "claude": {
+    "version": "2.1.358",
+    "source": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64-musl/-/claude-code-linux-arm64-musl-2.1.358.tgz",
+    "sha256": "1fe6c0b251bc834289a1db5587472c407608579ea6b44c299daae9c1f6d4ba33"
+  },
+  "referenceDigests": {
+    "dev": "sha256:127f83aaa297329fcd535cc2cbc2230e1a3a3044e92781f3e7ecdcb9128cbbd4",
+    "assistant": "sha256:dc349d044f73fadad8f29bd60744c3f0d27968ffbdf150c4198cdb65d8f770f5"
+  }
+}
