@@ -58,7 +58,7 @@ environments. The controller checks the template environment before start.
 | Step | Behavior and recovery |
 | --- | --- |
 | Validate | Offline opens no sockets. Unsupported modes, malformed endpoints and unavailable proxy SecretRefs fail closed. Remote loopback returns `RemoteLocalhost`. Other remote requests return `UnsupportedTarget`. |
-| DNS and TCP | Direct resolves the fixed model host. Proxy mode resolves only the proxy on the Mac. Check resolver settings for `DnsFailure`, address and port for `TcpFailure` or `ProxyRefused`. |
+| DNS and TCP | Direct resolves the fixed model host. Proxy mode resolves only the proxy on the Mac. Up to eight addresses for the chosen host share one TCP deadline. After a timeout, the next address can use its share of the remaining time without switching routes. Check resolver settings for `DnsFailure`, address and port for `TcpFailure` or `ProxyRefused`. |
 | HTTP CONNECT | The proxy receives the fixed host and port, and resolves the model name. Only 200 opens the tunnel. A 407 returns `ProxyAuthRequired`. No challenge response, redirect or direct retry follows. |
 | TLS | Require TLS 1.2 or later, hostname validation and a trusted chain. Check the named bundle for `InvalidCa`, the chain and hostname for `Certificate`, and protocol support for `TlsFailure`. |
 | Endpoint | Send one unauthenticated GET to the [list models endpoint](https://platform.claude.com/docs/en/api/models/list) per attempt. Read up to 8 KiB of HTTP headers, discard their contents and close. No message generation, keys, cookies, credentials, response bodies or redirect following. Even a 401 only establishes an HTTP response. |

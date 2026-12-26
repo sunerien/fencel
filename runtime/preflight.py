@@ -40,33 +40,45 @@ def attempt(config, context, deadline, report):
 
     def begin(stage, seconds, conn=None):
         report["failed"] = stage
-        remaining = min(deadline - time.monotonic(), seconds)
+        now = time.monotonic()
+        stage_deadline = min(deadline, now + seconds)
+        remaining = stage_deadline - now
         if remaining <= 0:
             raise TimeoutError
         # Bound the entire stage even when response bytes arrive very slowly.
         signal.setitimer(signal.ITIMER_REAL, remaining)
         if conn is not None:
             conn.settimeout(remaining)
+        return stage_deadline
 
     begin("Dns", config["connect"])
     addresses = socket.getaddrinfo(*target, type=socket.SOCK_STREAM)
     if not addresses:
         raise socket.gaierror
     passed.append("Dns")
-    begin("Tcp", config["connect"])
-    # Try only addresses returned for the chosen hop, under one TCP budget.
-    for family, kind, protocol, _, address in addresses[:8]:
-        conn = socket.socket(family, kind, protocol)
+    tcp_deadline = begin("Tcp", config["connect"])
+    # Share the remaining TCP budget across addresses of this hop only.
+    candidates = addresses[:8]
+    timed_out = False
+    for index, (family, kind, protocol, _, address) in enumerate(candidates):
+        remaining = tcp_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        conn = None
         try:
-            conn.settimeout(config["connect"])
+            conn = socket.socket(family, kind, protocol)
+            conn.settimeout(remaining / (len(candidates) - index))
             conn.connect(address)
             break
         except (TimeoutError, socket.timeout):
-            conn.close()
-            raise
+            timed_out = True
         except OSError:
+            pass
+        if conn is not None:
             conn.close()
     else:
+        if timed_out:
+            raise TimeoutError
         return "ProxyRefused" if proxy else "TcpFailure"
 
     with conn:

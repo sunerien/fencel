@@ -152,6 +152,63 @@ class Preflight(unittest.TestCase):
         )
         self.assertNotIn(b"Authorization", b"".join(self.requests))
 
+    def test_timed_out_ipv6_tries_ipv4_on_the_same_hop(self):
+        connect = socket.socket.connect
+        for proxy in (False, True):
+            with self.subTest(proxy=proxy):
+                port = self.listen(200 if proxy else None)
+                host = "proxy.invalid" if proxy else "api.anthropic.com"
+                self.config["proxy"] = [host, port] if proxy else None
+                candidates = [
+                    (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+                ]
+                failed = []
+
+                def connect_one(conn, address):
+                    if conn.family == socket.AF_INET6:
+                        failed.append((conn, conn.gettimeout()))
+                        raise socket.timeout
+                    return connect(conn, address)
+
+                with (
+                    patch("socket.getaddrinfo", return_value=candidates) as dns,
+                    patch("socket.socket.connect", new=connect_one),
+                ):
+                    report = probe.run(self.config)
+                dns.assert_called_once_with(host, port if proxy else 443, type=socket.SOCK_STREAM)
+                self.assertEqual(report["code"], "Reachable")
+                self.assertEqual(report["attempt"], 1)
+                self.assertEqual("Connect" in report["passed"], proxy)
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(failed[0][0].fileno(), -1)
+                self.assertLessEqual(failed[0][1], self.config["connect"] / 2)
+
+    def test_address_timeouts_share_the_remaining_overall_budget(self):
+        self.config.update(total=1, connect=5)
+        candidates = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (ip, 443))
+            for ip in ("127.0.0.1", "127.0.0.2")
+        ]
+        now = 10.0
+        budgets = []
+
+        def timeout(conn, address):
+            nonlocal now
+            budgets.append(conn.gettimeout())
+            now += budgets[-1]
+            raise socket.timeout
+
+        with (
+            patch("socket.getaddrinfo", return_value=candidates),
+            patch("socket.socket.connect", new=timeout),
+            patch("time.monotonic", side_effect=lambda: now),
+        ):
+            report = probe.run(self.config)
+        self.assertEqual(report["code"], "Timeout")
+        self.assertEqual(report["failed"], "Tcp")
+        self.assertEqual(budgets, [0.5, 0.5])
+
     def test_proxy_errors_are_terminal_and_redacted(self):
         for status, code in [
             (407, "ProxyAuthRequired"),
