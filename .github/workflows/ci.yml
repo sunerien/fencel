@@ -42,21 +42,15 @@ jobs:
     name: CPUI prototype (macOS)
     runs-on: macos-15
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: prototype
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Select Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup override set stable
-          rustc --version
+      - name: Use the pinned Rust toolchain
+        run: rustc --version
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - name: Check ADR fixtures without Docker
-        run: python3 -I -B ../experiments/adr-0001/run.py
-      - run: cargo test --locked
-      - run: cargo build --locked
+        run: python3 -I -B experiments/adr-0001/run.py
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked

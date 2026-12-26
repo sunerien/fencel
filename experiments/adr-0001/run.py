@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 IMAGE = "python@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e"
 LABEL = "dev.fencel.adr0001"
 ROOT = HERE.parents[1]
-BINARY = ROOT / "prototype/target/debug/examples/adr_0001"
+BINARY = ROOT / "target/debug/examples/adr_0001"
 
 
 def run(*args, **kwargs):
