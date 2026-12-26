@@ -1,0 +1,96 @@
+# Local lifecycle development
+
+The default [GUI Alpha](gui-alpha.md) stays in mock mode. This opt-in build
+uses an explicitly selected Linux ARM64 Docker Engine and a verified local
+image to run a fixed offline readiness task. It exercises the lifecycle
+in [issue #7](https://github.com/sunerien/fencel/issues/7). Desktop access,
+user commands, file transfers, model calls and credentials remain disabled.
+
+## Launch
+
+Use a trusted Docker CLI and local Unix socket. Review the selected paths
+before starting the controller. This example is for Kiri on Apple Silicon.
+The socket must be a real socket at the supplied absolute path. Do not point
+it at a remote forwarding service.
+
+```sh
+export FENCEL_DOCKER_BIN="$HOME/.kiri/bin/docker"
+export FENCEL_DOCKER_SOCKET="$HOME/.kiri/run/docker.sock"
+cargo run --locked --offline --features local-runtime -- --local
+```
+
+The build expects dependencies in Cargo's local cache. The selected
+[template](../runtime/README.md) must already exist in that engine with
+the exact config ID recorded under
+`localConfigDigests` in the [catalog](../runtime/templates.json).
+A different builder may produce a different ID. Review the image,
+build receipt, scan and SBOM before changing the catalog. This controller
+never pulls an image or resolves a tag.
+
+1. Choose Studio or Scratch and an image. **Create sandbox** reserves the
+   slot, creates a private named Docker volume and starts the task. The
+   controller checks the mount policy, UID/GID, loopback-only interface,
+   read-only root and actual cgroup limits before showing Running.
+2. The task exits after 15 minutes or on **Stop**. Closing the window
+   does not signal the guest. Relaunch with the same parameters to inspect
+   it. **Refresh** reconciles the selected engine with the local journal.
+3. **Remove compute · Keep files** removes a stopped container by its full
+   ID. The retained volume keeps its own ID. Reusing a slot creates a new
+   empty workspace. A recovery and export UI is still pending.
+4. **Review deletion** requests a one-use preview for that retained volume.
+   **Keep files** cancels it. **Confirm permanent deletion** expires after
+   30 seconds. The controller rechecks ownership before removing the exact
+   named volume. A crash during deletion requires inspection. The controller
+   never replays a purge.
+
+## State and recovery
+
+The private controller owns a directory lock and writes
+`~/.fencel-local/lifecycle.json` by atomic rename. This schema is separate
+from mock state. Scripts can read the snapshot without opening a Docker
+socket, for example with `jq '{seq, items, events}' ~/.fencel-local/lifecycle.json`.
+Treat the journal as private. It records the last observation. It cannot
+establish current runtime state on a disconnected target.
+
+- The controller binds the engine ID and socket path to the local owner.
+  The view receives a fresh private grant and bounded snapshots over an
+  inherited socket. Each mutation requires the current generation and
+  sequence. Progress updates carry operation and resource IDs.
+- An interrupted start reconciles the exact container and ownership labels.
+  A created but unstarted container can be removed without deleting its
+  volume. Unknown ownership or lost connectivity blocks dependent actions.
+  Stopping and removing compute can resume after verification.
+- Restarted means the container start timestamp changed. Oom and Missing
+  reflect an engine-reported OOM or absent container. A daemon restart
+  with unchanged identity and unchanged guest timestamp is indistinguishable
+  from a brief outage. Refresh after restoring the original connection.
+- On an invalid journal or failed write, quit, preserve the state directory,
+  and compare a private backup with the actual engine and resource IDs.
+  Restore the last compatible journal only after verifying ownership.
+  Never clear a volume or restore older workspace contents as part of
+  journal repair. Unknown schema versions are rejected without rewriting.
+- This first schema keeps 12 recent events, at most 12 outstanding resources
+  and 64 total creation IDs including tombstones. Larger histories, schema
+  upgrades and volume quotas need further work. No untrusted projects are
+  accepted. The unsigned view has no production OS isolation. See the
+  [security policy](security-v1.md) before expanding the workload.
+
+## Local checks
+
+```sh
+cargo test --workspace --locked --offline --all-features
+cargo clippy --workspace --locked --offline --all-features --all-targets -- -D warnings
+```
+
+With the explicit environment above and the development image available,
+run the two opt-in tests against disposable resources.
+
+```sh
+cargo test --locked --offline --features local-runtime local::tests::live_ -- --ignored --nocapture
+```
+
+One drives the CPUI controls offscreen through a private socket. The other
+reattaches, stops and removes compute, then reads a synthetic file through
+a read-only volume mount before confirming deletion. After interrupted
+tests, inspect the exact IDs and ownership labels before cleanup. Do not
+prune unrelated Docker resources.

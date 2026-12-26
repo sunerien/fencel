@@ -2,6 +2,8 @@
 
 [Issue #5](https://github.com/sunerien/fencel/issues/5) · [Architecture](adr/0001-local-sandbox.md) · [Threat model](security-v1.md)
 
+For the opt-in Docker lifecycle build, see [Local lifecycle development](local-runtime.md).
+
 ## Launch on macOS
 
 Install the Xcode command line tools and Rust through rustup. Run these

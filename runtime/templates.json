@@ -12,5 +12,9 @@
   "referenceDigests": {
     "dev": "sha256:127f83aaa297329fcd535cc2cbc2230e1a3a3044e92781f3e7ecdcb9128cbbd4",
     "assistant": "sha256:dc349d044f73fadad8f29bd60744c3f0d27968ffbdf150c4198cdb65d8f770f5"
+  },
+  "localConfigDigests": {
+    "dev": "sha256:7dda154000d5ee3fe3f033bbae12bb3e33f951f75c113fc5604a2a04690bfa73",
+    "assistant": "sha256:1ea2435683d7fe8275193744155b68f278efa41cf523191f60b76220672deac2"
   }
 }
