@@ -18,8 +18,13 @@ request number. The service checks actual access to its private state
 directory and validates settings and saved state. The mock model answers
 a fixed probe. Nothing checks Docker readiness or reaches a provider.
 
-1. Select **Create sample**. Watch operation 1 progress from acceptance
-   through workspace preparation to model readiness.
+1. Select **Development** or **Claude Code** on an ARM64 Mac. Inspect
+   the [template](../runtime/README.md), tool versions and reference digest.
+   Select **Create sample**. Simulated download, verification, extraction
+   and startup precede workspace preparation and model readiness.
+   **Cancel pull** releases the current mock reservation. **Retry pull**
+   starts a new attempt after cancellation or a failed digest check.
+   The GUI never downloads an image or allocates Docker resources.
 2. Close the window during creation. The controller finishes the accepted
    operation, saves progress and exits. Launch again to see the same
    operation. If the first controller still holds the lock, wait briefly
@@ -46,7 +51,9 @@ Version 1 accepts only `studio` or `scratch` as logical workspace names.
 Neither resolves to a project path. Only `offline` is supported. Settings
 are read-only to the service. Back up the file before editing it.
 New settings apply before creation. An existing `sandbox.json` keeps the
-settings captured at creation, owner and at most three ordered events.
+settings captured at creation, owner and up to seven ordered events for
+the current attempt. Earlier three-event samples without templates remain
+readable. Back up the original state before upgrading.
 Files must be regular, singly linked, owned by the user, at most 4096 bytes
 and not writable by other users.
 
@@ -60,8 +67,8 @@ and not writable by other users.
 
 For a clean demo, quit the client, wait for the controller to exit and
 move the private directory to a secure backup location. Keep backups
-private. Rolling back the build requires no migration. Older prototypes
-ignore this directory.
+private. To roll back, preserve new state separately and restore the
+corresponding pre-upgrade backup. Older clients cannot read pull events.
 
 ## Control contract
 
@@ -71,7 +78,7 @@ ignore this directory.
   random grant, owner, target and protocol version. A request repeats
   this binding with a channel-local requestId and one typed action.
   Unknown senders, mismatched owners and unsupported fields fail closed.
-- The three capabilities are Snapshot, Subscribe and CreateMock. Subscribe
+- Capabilities include Snapshot, Subscribe, CreateMock and ManageMockPull. Subscribe
   reads a bounded delta after the supplied watermark. The client polls
   while work is active and refreshes on demand when idle. After disconnect,
   the next launch starts with a snapshot. A sequence gap requires refresh.
@@ -82,8 +89,10 @@ ignore this directory.
   text, raw requests, paths and credentials. Invalid envelopes without a
   usable correlation ID receive zero.
 - The owner, local mock target and single creation slot identify one intent.
-  Repeated creation returns the same operation. A different workspace
-  conflicts. The controller commits a private file by atomic rename before
+  Repeated creation returns the current operation. Changing the workspace
+  or selected template conflicts. Cancel and retry require the current
+  attempt ID. Retry advances the event sequence and drops old history.
+  A cursor older than the retained window requires a fresh snapshot. The controller commits a private file by atomic rename before
   acknowledging a mutation. It recovers pending mock work on reattachment.
 - SecretRef can only indicate absence. The Session probe cannot receive
   user text. A future secret entry channel must be distinct from view
@@ -94,7 +103,7 @@ ignore this directory.
 
 ### Reserved mutations
 
-Only sample creation is implemented. Under ADR 0001 each future mutation
+Only mock creation and pull controls are implemented. Under ADR 0001 each future mutation
 needs a durable operationId bound to owner, target, action, intent key
 and canonical inputs. A matching retry returns the original outcome.
 Reject changed inputs under the same key. Reconcile unknown outcomes

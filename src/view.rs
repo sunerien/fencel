@@ -14,6 +14,7 @@ pub struct Dashboard {
     version: Option<String>,
     state: Result<Report, Code>,
     poll: Instant,
+    template: Template,
 }
 
 impl Dashboard {
@@ -24,6 +25,7 @@ impl Dashboard {
             version: None,
             state: Err(Code::Unavailable),
             poll: Instant::now(),
+            template: Template::Dev,
         };
         app.refresh();
         app
@@ -154,7 +156,11 @@ fn panel(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
 
 fn progress(ui: &mut Ui<'_>, op: Operation, events: &[Event]) {
     ui.row().gap(10).items_center().children(|ui| {
-        ui.badge(format!("{:?}", op.status)).success();
+        if op.status == Status::Ready {
+            ui.badge("Ready").success();
+        } else {
+            ui.badge(format!("{:?}", op.status));
+        }
         ui.text(format!("Operation #{}", op.operation_id))
             .mono()
             .text_sm();
@@ -166,15 +172,17 @@ fn progress(ui: &mut Ui<'_>, op: Operation, events: &[Event]) {
                 .text_color(theme().accent);
             ui.text(match event.payload_type {
                 Payload::CreateAccepted => "Create accepted",
+                Payload::Download => "Download",
+                Payload::Verification => "Verification",
+                Payload::Extraction => "Extraction",
+                Payload::Startup => "Startup",
+                Payload::PullCancelled => "Staging reservation released",
+                Payload::VerificationFailed => "Digest mismatch",
                 Payload::WorkspacePrepared => "Workspace prepared",
                 Payload::ModelReady => "Model ready",
             });
         });
     }
-    ui.separator();
-    ui.text("Reopen Fencel to resume from this snapshot.")
-        .text_sm()
-        .muted();
 }
 
 impl Dashboard {
@@ -248,22 +256,82 @@ impl Dashboard {
             Ok(r) => {
                 ui.heading(format!("{:?} workspace", r.settings.workspace));
                 if let Some(op) = r.operation {
+                    if let Some(pull) = &r.pull {
+                        ui.text(format!("Mock pull · {}", pull.template.id()))
+                            .mono()
+                            .text_sm();
+                        if op.status.pending() && ui.button("Cancel pull").outline().clicked() {
+                            self.dispatch(Action::CancelPull {
+                                attempt: op.operation_id,
+                            });
+                            return;
+                        }
+                        if matches!(op.status, Status::Cancelled | Status::Failed)
+                            && ui.button("Retry pull").primary().clicked()
+                        {
+                            self.dispatch(Action::RetryPull {
+                                attempt: op.operation_id,
+                            });
+                            return;
+                        }
+                    }
                     progress(ui, op, &r.events);
                 } else {
-                    ui.text("Create one sample to follow its progress through the controller.");
-                    ui.text("Close the window at any time. Your operation will continue.")
-                        .muted();
-                    if r.capabilities.contains(&Capability::CreateMock)
-                        && ui
+                    ui.row().gap(8).children(|ui| {
+                        for (choice, label) in [
+                            (Template::Dev, "Development"),
+                            (Template::Assistant, "Claude Code"),
+                        ] {
+                            let button = ui.button(label).small();
+                            let button = if self.template == choice {
+                                button.primary()
+                            } else {
+                                button.outline()
+                            };
+                            if button.clicked() {
+                                self.template = choice;
+                            }
+                        }
+                    });
+                    let compatible = self.template.supported(std::env::consts::ARCH);
+                    ui.text(format!(
+                        "{} v{} · {}",
+                        self.template.id(),
+                        CATALOG.version,
+                        CATALOG.platform
+                    ))
+                    .mono()
+                    .text_sm();
+                    ui.text(&CATALOG.tools).text_sm();
+                    if self.template == Template::Assistant {
+                        ui.text(format!("Claude Code {}", CATALOG.claude.version))
+                            .font_semibold();
+                    }
+                    if compatible && r.capabilities.contains(&Capability::CreateMock) {
+                        if ui
                             .button("Create sample")
                             .primary()
                             .icon_end(Icon::ArrowRight)
                             .clicked()
-                    {
-                        self.dispatch(Action::Create {
-                            workspace: r.settings.workspace,
-                        });
+                        {
+                            self.dispatch(Action::Create {
+                                workspace: r.settings.workspace,
+                                template: self.template,
+                            });
+                        }
+                    } else {
+                        ui.text("Requires an ARM64 target. Emulation is disabled.");
                     }
+                    ui.text("Offline shell · No desktop or login")
+                        .text_sm()
+                        .muted();
+                    let digest = self.template.digest();
+                    ui.column().gap(3).children(|ui| {
+                        ui.text("Reference manifest · SHA-256").text_sm().muted();
+                        for part in digest.as_bytes()[7..].chunks(32) {
+                            ui.text(String::from_utf8_lossy(part)).mono().text_sm();
+                        }
+                    });
                 }
             }
         }
@@ -294,7 +362,7 @@ impl Dashboard {
 impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if let Ok(r) = &self.state
-            && r.operation.is_some_and(|op| op.status != Status::Ready)
+            && r.operation.is_some_and(|op| op.status.pending())
         {
             ui.request_repaint();
             if Instant::now() >= self.poll {

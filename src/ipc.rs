@@ -137,7 +137,7 @@ fn supervise(
                 .report
                 .as_ref()
                 .and_then(|r| r.operation)
-                .is_some_and(|o| o.status != crate::domain::Status::Ready)
+                .is_some_and(|o| o.status.pending())
         {
             tick = Instant::now() + STEP;
             pending = true;
