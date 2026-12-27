@@ -1,5 +1,7 @@
 //! Opt-in local lifecycle. The controller owns the engine and durable state.
 #[cfg(feature = "local-runtime")]
+mod api;
+#[cfg(feature = "local-runtime")]
 mod credentials;
 #[cfg(feature = "local-runtime")]
 mod execution;
@@ -49,6 +51,11 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Api {
+        id: u64,
+        op: api::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Execution {
         id: u64,
@@ -226,6 +233,16 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn api_lifetime(&self, r: &Resource) -> Result<Option<std::process::Command>, Code> {
+        let mut command = self.api_document(r)?;
+        command.arg("lifetime");
+        Ok(Some(command))
+    }
+    #[cfg(feature = "local-runtime")]
+    fn api_document(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
     fn session_worker(&self, _: &Resource) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
@@ -272,6 +289,8 @@ struct Runtime<E> {
     credential_review: Option<credentials::Permit>,
     #[cfg(feature = "local-runtime")]
     gateway_preview: Option<(u64, u8, u64, std::time::Instant)>,
+    #[cfg(feature = "local-runtime")]
+    api_service: api::Service,
     stalled: bool,
 }
 
@@ -316,6 +335,8 @@ impl<E: Engine> Runtime<E> {
             credential_review: None,
             #[cfg(feature = "local-runtime")]
             gateway_preview: None,
+            #[cfg(feature = "local-runtime")]
+            api_service: api::Service::default(),
             stalled: false,
         })
     }
@@ -386,7 +407,8 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Execution { .. }
+            Action::Api { .. }
+            | Action::Execution { .. }
             | Action::Files { .. }
             | Action::Network { .. }
             | Action::Credential { .. } => Err(Code::Denied),
@@ -460,6 +482,8 @@ impl<E: Engine> Runtime<E> {
                 if !matches!(phase, Phase::Running | Phase::Restarted | Phase::Stopping) {
                     return Err(Code::Conflict);
                 }
+                #[cfg(feature = "local-runtime")]
+                self.cancel_messages(id);
                 self.record(id, Phase::Stopping)?;
                 self.reconcile(id)
             }
@@ -495,6 +519,8 @@ impl<E: Engine> Runtime<E> {
                 self.record(id, Phase::Purging)?;
                 self.check()?;
                 self.engine.purge(self.book.get(id)?)?;
+                #[cfg(feature = "local-runtime")]
+                self.remove_messages(id)?;
                 self.reconcile(id)
             }
         }
@@ -551,7 +577,7 @@ impl<E: Engine> Runtime<E> {
                         .profile(r.profile)
                         .map_err(|_| Code::InvalidState)?
                         .egress
-                        != network::Egress::Offline
+                        .uses_guest_gateway()
                     && self.engine.verify_gateway(&r).is_err() =>
             {
                 Some(Code::GatewayUnavailable)

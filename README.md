@@ -39,6 +39,15 @@ interactive PTY. **Detach** leaves the process running. **Cancel process**
 terminates its tree. See [commands and recovery](docs/local-runtime.md#commands-and-terminals)
 before running code. Use trusted projects and keep secrets out of the terminal.
 
+## Send an independent Claude message
+
+The local build supports an opt-in [Claude API session](docs/local-runtime.md#independent-claude-api).
+Use **Network settings** to select **Direct** and **Claude API** for a new
+sandbox. Enter your model ID, review the exact message and optional file,
+then choose **Send paid request** only if authorized. Every repeat needs
+a new approval. **Stop generation** preserves partial text. Reopen
+**Claude API** on the same sandbox to inspect prior sessions.
+
 ## Manage API keys
 
 Use **Credentials** in the local build. Choose a workspace and either
@@ -72,8 +81,8 @@ recovery and verification.
 
 ## Development
 
-The unsigned build does not support untrusted workloads, live Claude
-sessions, remote hosts or an interactive guest desktop yet. Check the
+The unsigned build does not support untrusted workloads, authenticated
+Claude Code sessions, remote hosts or an interactive guest desktop yet. Check the
 [architecture](docs/adr/0001-local-sandbox.md) and [threat model](docs/security-v1.md)
 before changing those boundaries.
 

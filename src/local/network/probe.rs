@@ -64,7 +64,7 @@ impl<E: Engine> Runtime<E> {
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<Report, Problem> {
         profile.check(site)?;
-        if profile.egress == Egress::FetchV1 {
+        if matches!(profile.egress, Egress::FetchV1 | Egress::MessagesV1) {
             return Err(Problem::PolicyDenied);
         }
         self.worker(profile, None, cancel).map(|(report, _)| report)

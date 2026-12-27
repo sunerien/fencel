@@ -120,6 +120,10 @@ pub(super) struct Fake {
 }
 impl Engine for Fake {
     #[cfg(feature = "local-runtime")]
+    fn api_lifetime(&self, _: &Resource) -> Result<Option<std::process::Command>, Code> {
+        Ok(None)
+    }
+    #[cfg(feature = "local-runtime")]
     fn verify_isolation(&self, _: &Resource) -> Result<(), Code> {
         if self.isolation_failed {
             Err(Code::Unavailable)

@@ -1,5 +1,8 @@
 //! One inherited private channel for the local development view. No listeners.
 mod keys;
+mod messages;
+#[cfg(test)]
+pub(super) use messages::exercise_messages;
 mod settings;
 mod terminal;
 use super::transfer::{Failure, Files, Grant, Page};
@@ -32,6 +35,8 @@ struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload: Option<execution::Payload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<api::Draft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<network::Profile>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -47,6 +52,8 @@ pub(super) struct Snapshot {
     file: Option<Page>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution: Option<Result<execution::Page, execution::Fault>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api: Option<Result<api::Page, api::Fault>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,7 +99,11 @@ impl Snapshot {
                     template: r.template,
                     phase: r.phase,
                     profile: r.profile,
-                    gateway: if r.phase == Phase::Running {
+                    gateway: if r.phase == Phase::Running
+                        || book
+                            .profile(r.profile)
+                            .is_ok_and(|p| p.egress == network::Egress::MessagesV1)
+                    {
                         book.profile(r.profile)
                             .map(|p| p.egress)
                             .unwrap_or_default()
@@ -144,6 +155,37 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if let Action::Api { id, op } = req.action {
+        run.confirmation = None;
+        run.review = None;
+        run.gateway_preview = None;
+        run.credential_review = None;
+        let page = if req.generation == run.book.generation
+            && req.after == run.book.seq
+            && req.payload.is_none()
+            && req.draft.is_none()
+        {
+            run.messages(id, op, req.message)
+        } else {
+            run.api_service.clear();
+            Err(api::Fault::Denied)
+        };
+        return ipc::send(
+            socket,
+            &Snapshot {
+                request,
+                generation: run.book.generation,
+                seq: run.book.seq,
+                api: Some(page),
+                done: true,
+                ..Default::default()
+            },
+        );
+    }
+    run.api_service.clear();
+    if req.message.is_some() {
+        return Ok(());
+    }
     if let Action::Execution { id, op } = req.action {
         run.confirmation = None;
         run.review = None;
@@ -292,6 +334,7 @@ pub(super) struct Client {
     request: u64,
     pub(super) state: Snapshot,
     pending: bool,
+    messages: messages::View,
     terminal: terminal::State,
     transfer: bool,
     credential_pending: bool,
@@ -316,6 +359,7 @@ impl Client {
             request: 0,
             state: Snapshot::default(),
             pending: false,
+            messages: messages::View::default(),
             terminal: terminal::State::default(),
             transfer: false,
             credential_pending: false,
@@ -361,6 +405,12 @@ impl Client {
             generation: self.state.generation,
             after: self.state.seq,
             action,
+            message: if let Action::Api { id, op } = action {
+                self.messages.id = id;
+                (op == api::Op::Review).then(|| self.messages.draft.clone())
+            } else {
+                None
+            },
             payload: if let Action::Execution { id, op } = action {
                 self.terminal.polling = matches!(op, execution::Op::Read { .. });
                 self.terminal.id = id;
@@ -407,6 +457,11 @@ impl Client {
             } else {
                 self.terminal = terminal::State::default();
             }
+            if let Some(Ok(page)) = &msg.api {
+                self.messages.accept(page)?;
+            } else if msg.api.is_none() {
+                self.messages = messages::View::default();
+            }
             self.state = msg;
             self.clock = Instant::now();
         }
@@ -432,6 +487,7 @@ impl Client {
                 generation: self.state.generation,
                 after: self.state.seq,
                 action,
+                message: None,
                 payload: None,
                 draft: None,
             },
@@ -439,6 +495,15 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if let Some(page) = &self.state.api {
+            return self.messages.panel(
+                ui,
+                page,
+                self.pending,
+                self.clock.elapsed(),
+                self.state.error.is_some(),
+            );
+        }
         if let Some(page) = &self.state.execution {
             return self.terminal.panel(
                 ui,
@@ -609,7 +674,11 @@ impl Client {
                     };
                     ui.text(format!("Next check · {route} (r{})", self.next.0))
                         .text_sm();
-                    if self.next.2 == network::Egress::FetchV1 {
+                    if self.next.2 == network::Egress::MessagesV1 {
+                        ui.text("Claude API · Paid approval per message")
+                            .text_sm()
+                            .font_medium();
+                    } else if self.next.2 == network::Egress::FetchV1 {
                         ui.text("HTTPS GET · Approval per request")
                             .text_sm()
                             .font_medium();
@@ -692,6 +761,14 @@ impl Client {
                     if self.pending {
                         continue;
                     }
+                    if row.gateway == network::Egress::MessagesV1
+                        && ui.button("Claude API").small().outline().clicked()
+                    {
+                        action = Some(Action::Api {
+                            id,
+                            op: api::Op::Open,
+                        })
+                    }
                     if row.gateway == network::Egress::FetchV1
                         && ui.button("Review HTTPS access").small().outline().clicked()
                     {
@@ -748,7 +825,11 @@ impl Client {
                             if let Some((_, confirm)) =
                                 self.state.confirm.filter(|(target, _)| *target == id)
                             {
-                                ui.text("Delete all files in this volume permanently?");
+                                ui.text(if row.gateway == network::Egress::MessagesV1 {
+                                    "Permanently delete workspace files and local API replies?"
+                                } else {
+                                    "Delete all files in this volume permanently?"
+                                });
                                 if ui.button("Confirm permanent deletion").outline().clicked() {
                                     action = Some(Action::Purge { id, confirm })
                                 }
@@ -790,13 +871,17 @@ impl App for Client {
             self.pending = false;
             self.state.error = Some(e)
         }
-        let watch = self.state.execution.is_none()
+        let watch = self.state.api.is_none()
+            && self.state.execution.is_none()
             && self.state.settings.is_none()
             && self.state.credential.is_none()
             && !self.state.rows.is_empty()
             && self.state.error.is_none()
             && self.state.confirm.is_none();
-        if awaiting_reply && !self.pending && (watch || self.state.execution.is_some()) {
+        if awaiting_reply
+            && !self.pending
+            && (watch || self.state.execution.is_some() || self.state.api.is_some())
+        {
             let delay = if watch {
                 Duration::from_secs(10)
             } else {
@@ -1083,6 +1168,7 @@ pub(super) fn check_cancel(run: &mut Runtime<Docker>, id: u64) {
             generation: run.book.generation,
             after: run.book.seq,
             payload: None,
+            message: None,
             action: Action::Files { op: Files::Cancel },
             draft: None,
         },

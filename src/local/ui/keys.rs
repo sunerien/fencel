@@ -99,7 +99,7 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Fault>) -> Option<Actio
             }
         }
     });
-    ui.text("Anthropic API key · macOS Keychain · Local engine only")
+    ui.text("Anthropic API key · macOS Keychain · Paid messages require approval")
         .font_medium();
     ui.text(match page.status {
         Status::Missing => "No key stored".to_string(),
@@ -137,8 +137,10 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Fault>) -> Option<Actio
         .mono()
         .text_sm();
         if !impact.eligible {
-            ui.text("Delivery requires a running sandbox with guest access off.")
-                .text_sm();
+            ui.text(
+                "Offline delivery requires a fresh sandbox. Review paid messages in Claude API.",
+            )
+            .text_sm();
         }
     }
     if let Some((token, change)) = page.confirm {

@@ -101,6 +101,46 @@ impl Store {
         Ok(Some(bytes))
     }
 
+    // API response content is private, separate from lifecycle and audit records.
+    // Only generated numeric names are accepted. Never truncate an existing session.
+    #[cfg(feature = "local-runtime")]
+    pub(crate) fn response_file(&self, id: u64, slot: u8, create: bool) -> io::Result<File> {
+        self.verify_directory()?;
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        let file = File::from(openat(
+            &self.directory,
+            format!("response-{id:016x}-{slot}.data"),
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != self.owner || m.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if create {
+            self.directory.sync_all()?
+        }
+        Ok(file)
+    }
+
+    #[cfg(feature = "local-runtime")]
+    pub(crate) fn remove_response(&self, id: u64, slot: u8) -> Result<(), Code> {
+        let file = self
+            .response_file(id, slot, false)
+            .map_err(|_| Code::Denied)?;
+        file.try_lock().map_err(|_| Code::Conflict)?;
+        unlinkat(
+            &self.directory,
+            format!("response-{id:016x}-{slot}.data"),
+            AtFlags::empty(),
+        )
+        .map_err(|_| Code::Unavailable)?;
+        self.directory.sync_all().map_err(|_| Code::Unavailable)
+    }
+
     pub fn settings(&self) -> Result<Settings, Code> {
         self.read("settings.json")
             .map_err(|_| Code::InvalidConfig)?

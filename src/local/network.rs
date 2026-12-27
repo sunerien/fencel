@@ -62,9 +62,16 @@ pub(super) enum Egress {
     Offline,
     ModelsV1,
     FetchV1,
+    #[serde(rename = "msg-v1")]
+    MessagesV1,
 }
 
 impl Egress {
+    #[cfg(feature = "local-runtime")]
+    pub(super) fn uses_guest_gateway(&self) -> bool {
+        matches!(self, Self::ModelsV1 | Self::FetchV1)
+    }
+
     pub(super) fn offline(&self) -> bool {
         *self == Self::Offline
     }
