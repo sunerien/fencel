@@ -94,7 +94,7 @@ fn restart_never_replays_start_or_purges_files() {
             run.book.get(1).unwrap().phase,
             match phase {
                 Phase::Stopping => Phase::Stopped,
-                Phase::Deleting => Phase::Retained,
+                Phase::Deleting => Phase::Stopped,
                 _ => Phase::Running,
             }
         );
@@ -119,6 +119,21 @@ pub(super) struct Fake {
     isolation_failed: bool,
 }
 impl Engine for Fake {
+    #[cfg(feature = "local-runtime")]
+    fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code> {
+        if !self.volume(r)? {
+            return Err(Code::Denied);
+        }
+        let container = match self.observe(r)? {
+            Observed::Absent => None,
+            Observed::Exited { .. } | Observed::Created => r.container.clone(),
+            _ => return Err(Code::Conflict),
+        };
+        Ok(resources::Stamp {
+            container,
+            fingerprint: [self.starts as u8; 32],
+        })
+    }
     #[cfg(feature = "local-runtime")]
     fn api_lifetime(&self, _: &Resource) -> Result<Option<std::process::Command>, Code> {
         Ok(None)
@@ -432,8 +447,12 @@ fn exercise_view(engine: impl Engine) {
     client.send(Action::Refresh).unwrap();
     for (button, volume) in [
         ("Create sandbox", false),
+        ("Resources", true),
+        ("Back to sandboxes", true),
         ("Stop", true),
         ("Remove compute · Keep files", true),
+        ("Confirm compute cleanup", true),
+        ("Back to sandboxes", true),
         ("Review deletion", true),
         ("Keep files", true),
         ("Review deletion", true),
@@ -1631,4 +1650,70 @@ fn ssh_recovery_queries_before_any_explicit_retry() {
     assert_eq!(run.engine.starts, 1);
     assert_eq!(run.engine.stops, 1);
     assert_eq!(run.engine.removes, 0);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn cleanup_is_read_only_until_confirmed_and_revalidates_every_candidate() {
+    use resources::{Op, Page};
+    for race in [
+        "restart",
+        "ownership",
+        "offline",
+        "replay",
+        "expired",
+        "lost",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private");
+        let mut run = Runtime::open(&path, Fake::default()).unwrap();
+        let id = 42;
+        run.apply(Action::Create {
+            id,
+            profile: 0,
+            name: Workspace::Studio,
+            template: Template::Dev,
+        })
+        .unwrap();
+        let plan = Op::Review { only: None };
+        assert!(
+            matches!(run.resources(plan),Ok(Page::Preview{ref entries,..}) if entries.is_empty())
+        );
+        run.apply(Action::Stop { id }).unwrap();
+        let before = std::fs::read(path.join(FILE)).unwrap();
+        let Page::Preview { entries, token, .. } = run.resources(plan).unwrap() else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(std::fs::read(path.join(FILE)).unwrap(), before);
+        assert_eq!(run.engine.removes, 0);
+        let confirm = Op::Confirm { token };
+        match race {
+            "restart" => run.engine.stops = 0,
+            "ownership" => run.engine.foreign = true,
+            "offline" => run.engine.offline = true,
+            "expired" => run.cleanup.as_mut().unwrap().issued -= std::time::Duration::from_secs(61),
+            "replay" => {
+                assert!(matches!(
+                    run.resources(confirm),
+                    Ok(Page::Finished {
+                        removed: 1,
+                        failed: 0
+                    })
+                ));
+                assert_eq!(run.book.get(id).unwrap().phase, Phase::Retained);
+                assert_eq!(run.engine.removes, 1);
+            }
+            _ => run.engine.probe_lost = true,
+        }
+        assert!(!matches!(
+            run.resources(confirm),
+            Ok(Page::Finished { removed: 1, .. })
+        ));
+        assert!(run.resources(confirm).is_err());
+        if race != "replay" {
+            assert_eq!(run.engine.removes, 0)
+        }
+        assert!(run.engine.volume);
+    }
 }

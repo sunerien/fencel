@@ -8,6 +8,8 @@ mod execution;
 #[cfg(feature = "local-runtime")]
 mod remote;
 #[cfg(feature = "local-runtime")]
+mod resources;
+#[cfg(feature = "local-runtime")]
 mod transfer;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
@@ -53,6 +55,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Resources {
+        op: resources::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Host {
         op: remote::Op,
@@ -251,6 +257,27 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn measure(&self, _: &Resource) -> Result<resources::Sample, Code> {
+        Err(Code::Unavailable)
+    }
+    #[cfg(feature = "local-runtime")]
+    fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code>;
+    #[cfg(feature = "local-runtime")]
+    fn remove_matching(
+        &mut self,
+        r: &Resource,
+        expected: &resources::Stamp,
+        expires: std::time::Instant,
+    ) -> Result<(), Code> {
+        if self.evidence(r)? != *expected || std::time::Instant::now() >= expires {
+            return Err(Code::Conflict);
+        }
+        if expected.container.is_some() {
+            self.remove(r)?
+        }
+        Ok(())
+    }
+    #[cfg(feature = "local-runtime")]
     fn api_lifetime(&self, r: &Resource) -> Result<Option<std::process::Command>, Code> {
         let mut command = self.api_document(r)?;
         command.arg("lifetime");
@@ -305,6 +332,8 @@ type Publisher = Box<dyn Fn(&Book)>;
 struct Runtime<E> {
     #[cfg(feature = "local-runtime")]
     hosts: remote::Manager,
+    #[cfg(feature = "local-runtime")]
+    cleanup: Option<resources::Plan>,
     store: Store,
     book: Book,
     engine: E,
@@ -355,6 +384,8 @@ impl<E: Engine> Runtime<E> {
         Ok(Self {
             #[cfg(feature = "local-runtime")]
             hosts: remote::Manager::default(),
+            #[cfg(feature = "local-runtime")]
+            cleanup: None,
             store,
             book,
             engine,
@@ -440,7 +471,8 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Host { .. }
+            Action::Resources { .. }
+            | Action::Host { .. }
             | Action::Api { .. }
             | Action::Execution { .. }
             | Action::Files { .. }
@@ -449,7 +481,10 @@ impl<E: Engine> Runtime<E> {
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {
-                        self.reconcile_intent(r.id, self.engine.remote())?;
+                        self.reconcile_intent(
+                            r.id,
+                            self.engine.remote() || r.phase == Phase::Deleting,
+                        )?;
                     }
                 }
                 Ok(())

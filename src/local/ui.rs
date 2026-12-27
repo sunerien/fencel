@@ -3,6 +3,7 @@ mod hosts;
 #[cfg(test)]
 pub(super) use hosts::exercise_hosts;
 mod keys;
+mod limits;
 mod messages;
 #[cfg(test)]
 pub(super) use messages::exercise_messages;
@@ -47,6 +48,8 @@ struct Request {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<Result<resources::Page, Code>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hosts: Option<remote::Page>,
     request: u64,
@@ -226,6 +229,7 @@ pub(super) fn serve<E: Engine>(
 }
 
 fn clear_reviews<E: Engine>(run: &mut Runtime<E>) {
+    run.cleanup = None;
     run.review = None;
     run.confirmation = None;
     run.credential_review = None;
@@ -240,6 +244,33 @@ fn serve_selected<E: Engine>(
     req: Request,
 ) -> io::Result<()> {
     let request = req.request;
+    if let Action::Resources { op } = req.action {
+        let plan = run.cleanup.take();
+        clear_reviews(run);
+        let page = if req.generation == run.book.generation
+            && req.after == run.book.seq
+            && req.message.is_none()
+            && req.payload.is_none()
+            && req.draft.is_none()
+        {
+            run.cleanup = plan;
+            run.resources(op)
+        } else {
+            Err(Code::Denied)
+        };
+        return ipc::send(
+            socket,
+            &Snapshot {
+                request,
+                generation: run.book.generation,
+                seq: run.book.seq,
+                resources: Some(page),
+                done: true,
+                ..Default::default()
+            },
+        );
+    }
+    run.cleanup = None;
     if !matches!(
         req.action,
         Action::Execution {
@@ -341,7 +372,10 @@ fn serve_selected<E: Engine>(
         // A detached view cannot cancel an accepted operation.
         let _ = ipc::send(&progress, &Snapshot::at(book, request));
     }));
-    let result = if req.action != Action::Refresh
+    let result = if matches!(req.action, Action::Remove { .. }) {
+        // Raw rm is an internal recovery operation. The view must supply a reviewed plan.
+        Err(Code::Denied)
+    } else if req.action != Action::Refresh
         && (req.generation != run.book.generation || req.after != run.book.seq)
     {
         Err(Code::SnapshotRequired)
@@ -623,6 +657,7 @@ impl Client {
                     if self.transfer
                         || self.credential_pending
                         || self.targets.active != 0
+                        || self.state.resources.is_some()
                         || self.state.hosts.is_some()
                     {
                         180
@@ -655,6 +690,15 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if let Some(page) = &self.state.resources {
+            return limits::panel(
+                ui,
+                page,
+                self.clock.elapsed(),
+                &self.targets.alias,
+                self.pending,
+            );
+        }
         if let Some(page) = &self.state.hosts {
             return self.targets.panel(ui, page, self.pending);
         }
@@ -787,6 +831,9 @@ impl Client {
         if let Some(code) = self.state.error {
             ui.heading(format!("Last operation: {code:?}"));
             let hint = match code {
+                Code::StorageFull => {
+                    "Storage full. Free space on the host or engine, then reopen and inspect before retrying."
+                }
                 Code::IsolationUnavailable => {
                     "Network isolation check failed. Compute removed. Refresh to review retained files."
                 }
@@ -806,7 +853,7 @@ impl Client {
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
                 ui.heading("New sandbox");
-                ui.text("Container · 15 minutes · No desktop or browser login.")
+                ui.text("15 min lifetime · 5 min idle · Files retained on expiry.")
                     .muted();
                 if !self.pending {
                     ui.row().gap(8).children(|ui| {
@@ -844,6 +891,11 @@ impl Client {
                         }
                     });
                     ui.text(&crate::domain::CATALOG.tools).text_sm();
+                    if !self.state.rows.is_empty()
+                        && ui.button("Preview cleanup").small().outline().clicked()
+                    {
+                        action = Some(limits::action(resources::Op::Review { only: None }))
+                    }
                     let route = match self.next.1 {
                         network::Route::Offline => "Offline",
                         network::Route::Direct => "Direct",
@@ -1010,6 +1062,9 @@ impl Client {
                             }
                         });
                     }
+                    if ui.button("Resources").small().outline().clicked() {
+                        action = Some(limits::action(resources::Op::Inspect { id }))
+                    }
                     match row.phase {
                         Phase::Running | Phase::Restarted => {
                             if ui.button("Stop").outline().clicked() {
@@ -1042,7 +1097,7 @@ impl Client {
                         | Phase::CleanupRequired
                             if ui.button("Remove compute · Keep files").outline().clicked() =>
                         {
-                            action = Some(Action::Remove { id })
+                            action = Some(limits::action(resources::Op::Review { only: Some(id) }))
                         }
                         _ => {}
                     }
@@ -1089,9 +1144,12 @@ impl App for Client {
         }
         if awaiting_reply
             && !self.pending
-            && (watch || self.state.execution.is_some() || self.state.api.is_some())
+            && (watch
+                || self.state.execution.is_some()
+                || self.state.api.is_some()
+                || self.state.resources.is_some())
         {
-            let delay = if watch {
+            let delay = if watch || self.state.resources.is_some() {
                 Duration::from_secs(10)
             } else {
                 Duration::from_millis(300)
@@ -1193,6 +1251,9 @@ fn files_panel(ui: &mut Ui<'_>, page: &Page) -> Option<Action> {
             Failure::Expired => "The selection expired. Start a new preview.",
             Failure::Unavailable => {
                 "Check the local engine and volume owner, then start a new preview."
+            }
+            Failure::DiskFull => {
+                "Storage full. Free space on the destination, then review and retry."
             }
             Failure::UnknownOutcome => {
                 "Publication unconfirmed. Inspect the destination before retrying."

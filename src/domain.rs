@@ -7,6 +7,7 @@ pub const CREATE_ID: u64 = 1; // One durable sample per installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Code {
+    StorageFull,
     InvalidConfig,
     InvalidState,
     Incompatible,
