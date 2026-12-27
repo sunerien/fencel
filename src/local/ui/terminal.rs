@@ -624,38 +624,69 @@ mod tests {
         click(&mut ctx, &mut target, &mut client, "Open shell");
         let req = ipc::receive::<Request>(&server).unwrap();
         assert!(matches!(req.payload,Some(Payload::Start(s)) if s.pty&&s.argv==["/bin/sh","-i"]));
-        let frame = Frame {
-            result: Outcome {
-                state: Status::Running,
-                started: 1,
-                ended: None,
-                signal: None,
-                code: None,
-            },
-            seq: 4,
-            out: Chunk {
-                offset: 0,
-                total: 6,
-                data: STANDARD.encode("中文"),
-            },
-            err: Chunk::default(),
+        let reply = |request, seq, out| {
+            let frame = Frame {
+                result: Outcome {
+                    state: Status::Running,
+                    started: 1,
+                    ended: None,
+                    signal: None,
+                    code: None,
+                },
+                seq,
+                out,
+                err: Chunk::default(),
+            };
+            ipc::send(
+                &server,
+                &Snapshot {
+                    request,
+                    done: true,
+                    execution: Some(Ok(Page::Session {
+                        session: 8,
+                        pty: true,
+                        frame,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         };
-        ipc::send(
-            &server,
-            &Snapshot {
-                request: req.request,
-                done: true,
-                execution: Some(Ok(Page::Session {
-                    session: 8,
-                    pty: true,
-                    frame,
-                })),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let finish_poll = |seq| {
+            let poll = ipc::receive::<Request>(&server).unwrap();
+            assert!(matches!(
+                poll.action,
+                Action::Execution {
+                    op: Op::Read {
+                        session: 8,
+                        out: 6,
+                        err: 0
+                    },
+                    ..
+                }
+            ));
+            assert!(poll.payload.is_none());
+            reply(
+                poll.request,
+                seq,
+                Chunk {
+                    offset: 6,
+                    total: 6,
+                    data: String::new(),
+                },
+            );
+        };
+        let output = || Chunk {
+            offset: 0,
+            total: 6,
+            data: STANDARD.encode("中文"),
+        };
+        reply(req.request, 4, output());
         ctx.frame(&mut target, &mut client);
         assert!(visible(&ctx, "Ctrl-C"));
+        // Exercise a poll during copy even on fast machines. Keep its reply
+        // in flight so the clipboard and input guarantees are tested separately.
+        client.clock -= Duration::from_secs(1);
         let bounds = ctx
             .accessibility()
             .nodes
@@ -679,8 +710,12 @@ mod tests {
         client.terminal.stage("hidden\ncommand".into());
         assert!(client.terminal.warning && client.terminal.input.is_empty());
         client.terminal.stage("粘贴".into());
-        assert!(!client.pending);
+        assert_eq!(client.terminal.input, "粘贴");
+        assert!(client.pending && client.terminal.polling);
+        assert!(client.terminal.queued.is_none() && client.terminal.payload.is_none());
         click(&mut ctx, &mut target, &mut client, "Enter");
+        finish_poll(4);
+        ctx.frame(&mut target, &mut client);
         let req = ipc::receive::<Request>(&server).unwrap();
         assert!(matches!(req.payload,Some(Payload::Input(s)) if s=="粘贴\n"));
         assert!(matches!(
@@ -690,8 +725,13 @@ mod tests {
                 ..
             }
         ));
-        client.pending = false;
+        reply(req.request, 5, output());
+        ctx.frame(&mut target, &mut client);
+        client.clock -= Duration::from_secs(1);
+        ctx.frame(&mut target, &mut client);
         click(&mut ctx, &mut target, &mut client, "Detach");
+        finish_poll(5);
+        ctx.frame(&mut target, &mut client);
         assert_eq!(
             ipc::receive::<Request>(&server).unwrap().action,
             Action::Refresh
