@@ -277,6 +277,11 @@ fn live_ssh() {
     };
     c.run.apply(create).unwrap();
     let cid = c.run.book.get(id).unwrap().container.clone();
+    let initial = c.run.engine.measure(c.run.book.get(id).unwrap()).unwrap();
+    assert_eq!(
+        (initial.cpu_milli, initial.memory, initial.pids),
+        (1000, 512 << 20, 64)
+    );
     start(
         &mut c.run,
         "/workspace",
@@ -332,9 +337,24 @@ fn live_ssh() {
         matches!(run.execute(id,execution::Op::List,None),Ok(execution::Page::List(_,v)) if v.len()==2)
     );
     verify(run, 2);
+    let attached = run.engine.measure(run.book.get(id).unwrap()).unwrap();
+    assert!(attached.ttl > 0 && attached.ttl < initial.ttl);
     run.apply(Action::Stop { id }).unwrap();
     assert_eq!(run.book.get(id).unwrap().phase, Phase::Stopped);
-    run.apply(Action::Remove { id }).unwrap();
+    let resources::Page::Preview { token, entries, .. } = run
+        .resources(resources::Op::Review { only: Some(id) })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        run.resources(resources::Op::Confirm { token }),
+        Ok(resources::Page::Finished {
+            removed: 1,
+            failed: 0
+        })
+    ));
     let page = call(&mut hosts, Op::Remove { id: host });
     assert_eq!(page.resources, vec![(id, Phase::Retained)]);
     call(

@@ -27,6 +27,17 @@ fn unavailable(_operation: &str, _error: io::Error) -> Code {
     Code::Unavailable
 }
 
+fn storage_error(e: io::Error) -> Code {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
+        Code::StorageFull
+    } else {
+        Code::Unavailable
+    }
+}
+
 impl Store {
     #[cfg(feature = "local-runtime")]
     pub(crate) fn target(&self, id: u64) -> Result<PathBuf, Code> {
@@ -192,7 +203,8 @@ impl Store {
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let dir = &self.directory;
         let mut temp = File::from(
-            openat(dir, &name, flags, Mode::RUSR | Mode::WUSR).map_err(|_| Code::Unavailable)?,
+            openat(dir, &name, flags, Mode::RUSR | Mode::WUSR)
+                .map_err(|e| storage_error(e.into()))?,
         );
         let result = temp
             .write_all(&bytes)
@@ -203,7 +215,7 @@ impl Store {
         }
         result
             .and_then(|_| self.directory.sync_all())
-            .map_err(|_| Code::Unavailable)
+            .map_err(storage_error)
     }
 }
 #[cfg(test)]

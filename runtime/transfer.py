@@ -7,6 +7,7 @@ extraction, file URL opening, project commands or host mounts are involved.
 import base64
 import binascii
 import ctypes
+import errno
 import fnmatch
 import hashlib
 import json
@@ -364,10 +365,16 @@ def main():
         os.close(root)
 
 
+def failure(error):
+    if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "diskFull"
+    return "rejected"
+
+
 if __name__ == "__main__":
     try:
         main()
     except FileExistsError:
         emit({"error": "conflict"})
-    except (OSError, ValueError, TypeError):
-        emit({"error": "rejected"})
+    except (OSError, ValueError, TypeError) as error:
+        emit({"error": failure(error)})

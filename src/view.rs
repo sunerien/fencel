@@ -84,6 +84,10 @@ impl Dashboard {
 
 fn failure(code: Code) -> (&'static str, &'static str) {
     match code {
+        Code::StorageFull => (
+            "Storage full",
+            "Free disk space and reopen to inspect saved state.",
+        ),
         #[cfg(feature = "local-runtime")]
         Code::IsolationUnavailable => (
             "Sandbox isolation check failed",

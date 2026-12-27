@@ -34,6 +34,7 @@ pub(super) enum Failure {
     Cancelled,
     Unavailable,
     Expired,
+    DiskFull,
     UnknownOutcome,
 }
 
@@ -217,6 +218,7 @@ fn worker(
             if let Some(err) = msg["error"].as_str() {
                 return Err(abort.unwrap_or(match err {
                     "conflict" => Failure::Conflict,
+                    "diskFull" => Failure::DiskFull,
                     "unknown" => Failure::UnknownOutcome,
                     _ => Failure::Rejected,
                 }));
@@ -505,6 +507,7 @@ impl<E: Engine> Runtime<E> {
                     }
                     Err(error) => {
                         receipt(match error {
+                            Failure::DiskFull => "diskFull",
                             Failure::UnknownOutcome => "unknown",
                             Failure::Cancelled => "cancelled",
                             _ => "rejected",

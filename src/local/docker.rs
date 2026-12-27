@@ -36,12 +36,43 @@ pub(super) struct Docker {
     pub(super) target: Option<u64>,
 }
 
+fn deadline(r: &Resource) -> String {
+    r.created.saturating_add(900_000).to_string()
+}
+
+fn task_matches(cmd: &Value, r: &Resource) -> bool {
+    if cmd == &json!(["python3", "-I", "-c", TASK, deadline(r)])
+        || cmd == &json!(["python3", "-I", "-c", LEGACY_TASK])
+    {
+        return true;
+    }
+    // Match the exact pre-lease supervisor so an upgrade never mistakes a
+    // healthy existing container for one that failed its isolation policy.
+    #[cfg(feature = "local-runtime")]
+    if let Some(source) = cmd[3].as_str() {
+        use sha2::{Digest, Sha256};
+        return cmd == &json!(["python3", "-I", "-c", source])
+            && format!("{:x}", Sha256::digest(source.as_bytes()))
+                == "4785508ebe6cdca132c0ad9e8e325d2f2277f684dac90fd0e5791ac21710006d";
+    }
+    false
+}
+
 impl Resource {
     fn key(&self) -> String {
         format!("fencel-{:016x}-{:016x}", self.id, self.nonce)
     }
     pub(super) fn volume_name(&self) -> String {
         format!("{}-data", self.key())
+    }
+}
+
+fn docker_failure(stderr: &[u8]) -> Code {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("no space left on device") || text.contains("disk quota exceeded") {
+        Code::StorageFull
+    } else {
+        Code::Unavailable
     }
 }
 
@@ -58,6 +89,24 @@ fn clean_environment(env: &Value) -> bool {
 }
 
 impl Docker {
+    fn volume_info(&self, r: &Resource) -> Result<Option<Value>, Code> {
+        let name = r.volume_name();
+        let list = self.command(&["volume", "ls", "--filter", &format!("name={name}"), "-q"])?;
+        if !list.lines().any(|n| n == name) {
+            return Ok(None);
+        }
+        let raw = self.command(&["volume", "inspect", "--format", "{{json .}}", &name])?;
+        let v: Value = serde_json::from_str(&raw).map_err(|_| Code::InvalidState)?;
+        if v["Name"] != name
+            || v["Labels"]["dev.fencel.owner"] != self.label(r)
+            || v["Driver"] != "local"
+            || !(v["Options"].is_null() || v["Options"] == json!({}))
+        {
+            return Err(Code::Denied);
+        }
+        Ok(Some(v))
+    }
+
     pub(super) fn selected() -> Result<Self, Code> {
         let var = |key| env::var(key).map_err(|_| Code::InvalidConfig);
         Self::connect(&var("FENCEL_DOCKER_BIN")?, &var("FENCEL_DOCKER_SOCKET")?)
@@ -104,10 +153,16 @@ impl Docker {
             .client()
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|_| Code::Unavailable)?;
+        let err = child.stderr.take().ok_or(Code::Unavailable)?;
+        let failure = thread::spawn(move || {
+            let mut bytes = vec![];
+            let _ = err.take(8192).read_to_end(&mut bytes);
+            docker_failure(&bytes)
+        });
         let out = child.stdout.take().ok_or(Code::Unavailable)?;
         let reader = thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -118,7 +173,7 @@ impl Docker {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Err(Code::Unavailable),
+                Ok(Some(_)) => return Err(failure.join().unwrap_or(Code::Unavailable)),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
                 _ => {
                     let _ = child.kill();
@@ -199,8 +254,7 @@ impl Docker {
         if !clean_environment(&c["Env"])
             || c["User"] != "10001:10001"
             || c["WorkingDir"] != "/workspace"
-            || (c["Cmd"] != json!(["python3", "-I", "-c", TASK])
-                && c["Cmd"] != json!(["python3", "-I", "-c", LEGACY_TASK]))
+            || !task_matches(&c["Cmd"], r)
             || h["NetworkMode"] != "none"
             || h["LogConfig"]["Type"] != "none"
             || h["Privileged"] != false
@@ -232,6 +286,82 @@ impl Docker {
 }
 
 impl Engine for Docker {
+    #[cfg(feature = "local-runtime")]
+    fn measure(&self, r: &Resource) -> Result<resources::Sample, Code> {
+        let data = self.verified(r)?;
+        self.policy(r, &data)?;
+        if data["State"]["Status"] != "running"
+            || data["State"]["StartedAt"].as_str() != r.started.as_deref()
+            || data["Config"]["Cmd"][3] != TASK
+        {
+            return Err(Code::Conflict);
+        }
+        let cid = r.container.as_deref().ok_or(Code::Denied)?;
+        let raw = self.command(&[
+            "exec",
+            cid,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/execution_client.py"),
+            "resources",
+        ])?;
+        let sample: resources::Sample =
+            serde_json::from_str(&raw).map_err(|_| Code::Unavailable)?;
+        if sample.jobs.len() > 4 || sample.streams > 1 || sample.ttl > 900 || sample.idle > 300 {
+            return Err(Code::InvalidState);
+        }
+        Ok(sample)
+    }
+
+    #[cfg(feature = "local-runtime")]
+    fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code> {
+        use sha2::{Digest, Sha256};
+        self.context()?;
+        let volume = self.volume_info(r)?;
+        let data = self.inspect(r)?;
+        if volume.is_none() && (data.is_some() || r.container.is_some() || r.started.is_some()) {
+            return Err(Code::Denied);
+        }
+        let container = if let Some(d) = &data {
+            // A restart may have completed while disconnected. Bind this review
+            // to the current stopped incarnation, including StartedAt and FinishedAt.
+            let state = &d["State"];
+            if state["Running"] != false
+                || !matches!(state["Status"].as_str(), Some("created" | "exited"))
+            {
+                return Err(Code::Conflict);
+            }
+            Some(d["Id"].as_str().ok_or(Code::Denied)?.to_owned())
+        } else {
+            None
+        };
+        let evidence = json!([
+            volume.as_ref().map(|v| (&v["CreatedAt"], &v["Labels"])),
+            data.as_ref().map(|d| &d["State"])
+        ]);
+        Ok(resources::Stamp {
+            has_volume: volume.is_some(),
+            container,
+            fingerprint: Sha256::digest(evidence.to_string()).into(),
+        })
+    }
+    #[cfg(feature = "local-runtime")]
+    fn remove_matching(
+        &mut self,
+        r: &Resource,
+        expected: &resources::Stamp,
+        expires: std::time::Instant,
+    ) -> Result<(), Code> {
+        if self.evidence(r)? != *expected || std::time::Instant::now() >= expires {
+            return Err(Code::Conflict);
+        }
+        if let Some(cid) = &expected.container {
+            self.command(&["rm", cid])?;
+        }
+        Ok(())
+    }
     fn remote(&self) -> bool {
         self.target.is_some()
     }
@@ -268,6 +398,18 @@ impl Engine for Docker {
             return Err(Code::Denied);
         }
         Ok(())
+    }
+    #[cfg(feature = "local-runtime")]
+    fn api_lifetime(&self, r: &Resource) -> Result<Option<Command>, Code> {
+        let data = self.verified(r)?;
+        self.policy(r, &data)?;
+        let mut cmd = self.api_document(r)?;
+        cmd.arg(if data["Config"]["Cmd"][3] == TASK {
+            "lifetime"
+        } else {
+            "legacy-lifetime"
+        });
+        Ok(Some(cmd))
     }
     #[cfg(feature = "local-runtime")]
     fn api_document(&self, r: &Resource) -> Result<Command, Code> {
@@ -411,21 +553,7 @@ impl Engine for Docker {
         })
     }
     fn volume(&self, r: &Resource) -> Result<bool, Code> {
-        let name = r.volume_name();
-        let list = self.command(&["volume", "ls", "--filter", &format!("name={name}"), "-q"])?;
-        if !list.lines().any(|n| n == name) {
-            return Ok(false);
-        }
-        let raw = self.command(&["volume", "inspect", "--format", "{{json .}}", &name])?;
-        let v: Value = serde_json::from_str(&raw).map_err(|_| Code::InvalidState)?;
-        if v["Name"] != name
-            || v["Labels"]["dev.fencel.owner"] != self.label(r)
-            || v["Driver"] != "local"
-            || !(v["Options"].is_null() || v["Options"] == json!({}))
-        {
-            return Err(Code::Denied);
-        }
-        Ok(true)
+        Ok(self.volume_info(r)?.is_some())
     }
     fn allocate(&mut self, r: &Resource) -> Result<(), Code> {
         self.context()?;
@@ -479,6 +607,7 @@ impl Engine for Docker {
             "-I",
             "-c",
             TASK,
+            &deadline(r),
         ])?;
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Code::InvalidState);
@@ -574,4 +703,15 @@ fn network_policy_rejects_injected_environment() {
         assert!(!clean_environment(&json!([item])));
     }
     assert!(!clean_environment(&Value::Null));
+}
+
+#[test]
+fn storage_failure_reports_only_a_recovery_category() {
+    for err in [
+        "daemon: no space left on device /private/path",
+        "Disk quota exceeded for private-account",
+    ] {
+        assert_eq!(docker_failure(err.as_bytes()), Code::StorageFull);
+    }
+    assert_eq!(docker_failure(b"permission denied"), Code::Unavailable);
 }

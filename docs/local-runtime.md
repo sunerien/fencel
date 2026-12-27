@@ -47,12 +47,16 @@ never pulls an image or resolves a tag.
    controller checks the mount policy, UID/GID, loopback-only interface,
    read-only root and actual cgroup limits. It requires all nine Linux
    egress denials and verifies any selected gateway before showing Running.
-2. The task exits after 15 minutes or on **Stop**. Closing the window
-   does not signal the guest. Relaunch with the same parameters to inspect
-   it. **Refresh** reconciles the selected engine with the local journal.
-3. **Remove compute · Keep files** removes a stopped container by its full
-   ID. The retained volume keeps its own ID. Reusing a slot creates a new
-   empty workspace. Use **Files & export** on the retained ID to recover results.
+2. **Resources** shows target measurements, remaining time and active work.
+   New compute exits at the first of **Stop**, five minutes of inactivity
+   or the 15-minute creation deadline. Closing the window leaves the guest
+   supervisor running. **Refresh** reconciles the engine with the journal.
+3. Choose **Remove compute · Keep files** for one stopped sandbox or
+   **Preview cleanup** for the selected host. Review the IDs, ownership and
+   retention scope. **Confirm compute cleanup** removes matching containers
+   by full ID. The retained volume keeps its own ID. Reusing a slot creates
+   a new empty workspace. Use **Files & export** on the retained ID to recover
+   results. See [limits and recovery](adr/0010-resource-limits.md).
 4. **Review deletion** requests a one-use preview for that retained volume.
    **Keep files** cancels it. **Confirm permanent deletion** expires after
    30 seconds. The controller rechecks ownership before removing the exact
@@ -70,7 +74,7 @@ use the session service. Imported files never start commands automatically.
   `/workspace` and optional finite stdin. Separate streams are the default.
   Toggle **Separate streams** to use a PTY with merged output instead.
   The deadline button switches between 60 and 600 seconds. The sandbox
-  still stops 15 minutes after it starts.
+  stops at its absolute deadline even when a command is running.
 - **Open shell** explicitly launches `/bin/sh -i` with a PTY. Type or
   paste a single line, review it and choose **Send** or **Enter** to append
   a newline. Check the selected dimensions with `stty size`. **Ctrl-C**
@@ -178,7 +182,8 @@ establish current runtime state on a disconnected target.
 - An interrupted start reconciles the exact container and ownership labels.
   A created but unstarted container can be removed without deleting its
   volume. Unknown ownership or lost connectivity blocks dependent actions.
-  Stopping and removing compute can resume after verification.
+  A pending stop can resume after verification on the local engine.
+  If removal was interrupted, refresh and review any surviving compute again.
 - Restarted means the container start timestamp changed. Oom and Missing
   reflect an engine-reported OOM or absent container. A daemon restart
   with unchanged identity and unchanged guest timestamp is indistinguishable
@@ -205,7 +210,8 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 
 With the explicit environment above and both verified local images available,
 run the lifecycle, execution, transfer, credential, Code, API and gateway tests against disposable
-resources. The credential tests need permission to create a temporary
+resources. The resource test deliberately restarts one of two disposable
+containers during a cleanup review. The credential tests need permission to create a temporary
 macOS Keychain. They do not open the user's login Keychain.
 
 ```sh

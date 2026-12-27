@@ -4,6 +4,7 @@ import base64
 import ctypes
 import errno
 import json
+import math
 import os
 import resource
 import select
@@ -19,6 +20,31 @@ ADDRESS = "\0fencel.exec.v1"
 LIMIT = 16384
 PAGE = 384
 MAX_JOBS = 16
+
+
+TTL = 900
+IDLE = 300
+
+
+class Lease:
+    def __init__(self, expires, wall, boot):
+        # The immutable container argument survives a controller or engine restart.
+        # BOOTTIME includes suspend and caps the remaining budget after a clock rollback.
+        self.expires = expires
+        self.deadline = boot + min(TTL, max(0, expires - wall))
+        self.last_active = boot
+
+    def sample(self, wall, boot, active):
+        if active:
+            self.last_active = boot
+        self.deadline = min(self.deadline, boot + self.expires - wall)
+        remaining = self.deadline - boot
+        idle = self.last_active + IDLE - boot
+        return max(0, math.ceil(remaining)), max(0, math.ceil(idle))
+
+
+def boot_time():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def millis():
@@ -323,7 +349,29 @@ def dispatch(jobs, req):
     return jobs[sid].request(req)
 
 
-def serve(listener, jobs):
+def limits():
+    def read(name):
+        with open("/sys/fs/cgroup/" + name, encoding="ascii") as f:
+            return f.read()
+
+    def size(path, available=False):
+        info = os.statvfs(path)
+        return (info.f_bavail if available else info.f_blocks) * info.f_frsize
+
+    quota, period = map(int, read("cpu.max").split())
+    events = dict(line.split() for line in read("memory.events").splitlines())
+    return dict(
+        cpu_milli=quota * 1000 // period,
+        memory=int(read("memory.max")),
+        pids=int(read("pids.max")),
+        tmp=size("/tmp"),
+        claude=size("/run/claude"),
+        free=size("/workspace", True),
+        oom_kills=int(events["oom_kill"]),
+    )
+
+
+def serve(listener, jobs, streams, lease):
     conn, _ = listener.accept()
     with conn:
         pid, uid, _ = struct.unpack(
@@ -338,7 +386,25 @@ def serve(listener, jobs):
         if len(data) > 2048:
             return
         try:
-            response = dispatch(jobs, json.loads(data))
+            req = json.loads(data)
+            # Recheck after waiting for a packet. A late start must not revive
+            # an expired sandbox between the main loop and dispatch.
+            active = [sid for sid, j in jobs.items() if j.result["state"] == "running"]
+            ttl, idle = lease.sample(time.time(), boot_time(), bool(active or streams))
+            if not ttl or not idle:
+                return
+            if req == {"op": "stream"}:
+                if streams:
+                    response = {"error": "busy"}
+                else:
+                    streams.add(conn.dup())
+                    response = {"active": True}
+            elif req == {"op": "resources"}:
+                response = dict(ttl=ttl, idle=idle, jobs=active, streams=len(streams), **limits())
+            else:
+                response = dispatch(jobs, req)
+                if req.get("op") == "start" and "error" not in response:
+                    lease.last_active = boot_time()
         except (ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError):
             response = {"error": "denied"}
         except OSError:
@@ -351,15 +417,20 @@ def main():
         raise SystemExit(1)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))
-    signal.alarm(900)
+    lease = Lease(int(sys.argv[1]) / 1000, time.time(), boot_time())
+    signal.alarm(TTL)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.makedirs("/tmp/home", mode=0o700, exist_ok=True)
     jobs = {}
+    streams = set()
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(ADDRESS)
         listener.listen(4)
         while True:
-            readers = [listener]
+            active = any(j.result["state"] == "running" for j in jobs.values())
+            if min(lease.sample(time.time(), boot_time(), bool(active or streams))) == 0:
+                return
+            readers = [listener, *streams]
             writers = []
             for job in jobs.values():
                 if job.result["state"] != "running":
@@ -368,9 +439,13 @@ def main():
                 readers.extend(fd for fd in (job.control, job.out.fd, job.err.fd) if fd is not None)
                 if job.pending:
                     writers.append(job.stdin)
-            if listener in select.select(readers, writers, [], 0.5)[0]:
+            ready = select.select(readers, writers, [], 0.25)[0]
+            for stream in streams.intersection(ready):
+                streams.remove(stream)
+                stream.close()
+            if listener in ready:
                 try:
-                    serve(listener, jobs)
+                    serve(listener, jobs, streams, lease)
                 except OSError:
                     pass
 

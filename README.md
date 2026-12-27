@@ -39,6 +39,15 @@ interactive PTY. **Detach** leaves the process running. **Cancel process**
 terminates its tree. See [commands and recovery](docs/local-runtime.md#commands-and-terminals)
 before running code. Use trusted projects and keep secrets out of the terminal.
 
+## Inspect limits and recover space
+
+Open **Resources** for a sandbox to check effective limits, remaining time
+and active sessions. New compute stops after five idle minutes or at its
+15-minute deadline. **Preview cleanup** lists eligible compute for the
+selected engine. Confirm to remove those containers while retaining every
+workspace. See [resource limits and recovery](docs/adr/0010-resource-limits.md)
+before separately deleting any volume.
+
 ## Use a trusted Linux host
 
 In the local build, open **Hosts** and choose **Add SSH host**. Compare

@@ -186,3 +186,16 @@ class Transfers(unittest.TestCase):
                 [{"path": p, "data": "YQ==", "executable": False} for p in ("Resume", "RESUME")]
             )
         self.assertFalse((self.repo / "result").exists())
+
+    def test_disk_full_before_publish_is_recoverable(self):
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            self.assertEqual(t.failure(OSError(code, "private path")), "diskFull")
+        self.assertEqual(t.failure(OSError(errno.EPERM, "private path")), "rejected")
+        (self.repo / "prior").write_text("safe")
+        rows = self.scan()
+        with patch.object(t, "write_entry", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                self.publish(rows)
+        self.assertEqual(list(self.repo.iterdir()), [self.repo / "prior"])
+        self.publish(rows)
+        self.assertEqual((self.repo / "result" / "prior").read_text(), "safe")
