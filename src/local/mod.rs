@@ -2,6 +2,8 @@
 #[cfg(feature = "local-runtime")]
 mod credentials;
 #[cfg(feature = "local-runtime")]
+mod execution;
+#[cfg(feature = "local-runtime")]
 mod transfer;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
@@ -47,6 +49,11 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Execution {
+        id: u64,
+        op: execution::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Credential {
         slot: credentials::SecretRef,
@@ -219,6 +226,10 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn session_worker(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
     fn credential_worker(&self, _: &Resource) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
@@ -375,9 +386,10 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Files { .. } | Action::Network { .. } | Action::Credential { .. } => {
-                Err(Code::Denied)
-            }
+            Action::Execution { .. }
+            | Action::Files { .. }
+            | Action::Network { .. }
+            | Action::Credential { .. } => Err(Code::Denied),
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {

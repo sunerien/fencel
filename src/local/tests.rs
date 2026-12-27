@@ -453,6 +453,41 @@ fn exercise_view(engine: impl Engine) {
     assert!(!run.engine.volume(&run.book.items[0]).unwrap());
 }
 
+#[cfg(feature = "local-runtime")]
+#[test]
+fn execution_rejects_a_disconnected_daemon_before_admission() {
+    use execution::{Fault, Op, Payload, Spec};
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    run.apply(Action::Create {
+        profile: 0,
+        id: 87,
+        name: Workspace::Studio,
+        template: Template::Dev,
+    })
+    .unwrap();
+    run.engine.offline = true;
+    let spec = Spec {
+        argv: vec!["pwd".into()],
+        cwd: "/workspace".into(),
+        pty: false,
+        stdin: String::new(),
+        rows: 24,
+        cols: 80,
+        timeout: 30,
+    };
+    assert!(matches!(
+        run.execute(87, Op::Start { session: 1 }, Some(Payload::Start(spec))),
+        Err(Fault::Unavailable)
+    ));
+    assert!(
+        run.store
+            .read_bounded(&execution::filename(87), 4096)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn corrupt_or_foreign_journal_is_never_replaced() {
     let dir = tempfile::tempdir().unwrap();

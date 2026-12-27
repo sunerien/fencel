@@ -115,6 +115,21 @@ fn fixture() -> (tempfile::TempDir, Runtime<Fake>) {
     (dir, run)
 }
 
+#[test]
+fn execution_intent_disables_delivery_even_on_a_damaged_journal() {
+    let (_dir, run) = fixture();
+    let resource = run.book.get(17).unwrap();
+    assert!(run.eligible(slot(), resource));
+    run.store
+        .write_json(&execution::filename(17), &0, 4096)
+        .unwrap();
+    assert!(!run.eligible(slot(), resource));
+    assert!(matches!(
+        run.credential_target(slot(), 17),
+        Err(Fault::Denied)
+    ));
+}
+
 fn op(
     run: &mut Runtime<Fake>,
     vault: &Memory,

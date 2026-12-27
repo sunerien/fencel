@@ -2,7 +2,7 @@
 
 The default [GUI Alpha](gui-alpha.md) stays in mock mode. This opt-in build
 uses an explicitly selected Linux ARM64 Docker Engine and a verified local
-image to run a fixed offline readiness task. It exercises the lifecycle
+image to start an offline session service. It exercises the lifecycle
 in [issue #7](https://github.com/sunerien/fencel/issues/7).
 [Reviewed file transfers](workspace-transfers.md) and
 [Mac network diagnostics](adr/0002-local-network-profiles.md) are available.
@@ -12,7 +12,7 @@ A separate [HTTPS GET policy](adr/0004-local-egress.md) allows a single
 reviewed request to one exact registry or user destination per grant.
 The optional settings panel can test a saved route without granting the guest
 network access. [Keychain references](adr/0005-local-credentials.md) support an
-explicit offline delivery check. Desktop access, user commands, model
+explicit offline delivery check. Desktop access, model
 generation and authenticated provider calls remain disabled.
 
 ## Launch
@@ -53,6 +53,36 @@ never pulls an image or resolves a tag.
    named volume. A crash during deletion requires inspection. The controller
    never replays a purge.
 
+## Commands and terminals
+
+Use **Terminal** on a running sandbox created with this build. Legacy idle
+containers can be stopped and removed normally. Create a new sandbox to
+use the session service. Imported files never start commands automatically.
+
+- **Run command** takes a JSON argument array. Try `["pwd"]` or
+  `["printf", "%s", "a b; $(literal)"]`. Enter a directory under
+  `/workspace` and optional finite stdin. Separate streams are the default.
+  Toggle **Separate streams** to use a PTY with merged output instead.
+  The deadline button switches between 60 and 600 seconds. The sandbox
+  still stops 15 minutes after it starts.
+- **Open shell** explicitly launches `/bin/sh -i` with a PTY. Type or
+  paste a single line, review it and choose **Send** or **Enter** to append
+  a newline. Check the selected dimensions with `stty size`. **Ctrl-C**
+  sends the terminal interrupt character. **Cancel process** ends the tree.
+- **History** expands retained text. **Copy** puts that stream's retained
+  plain text on the Mac clipboard. Programs cannot request clipboard access.
+  Never enter secrets here. Use a fresh sandbox for credential checks.
+- Both modes continue on **Detach**, window close and controller loss.
+  Go back to **Terminal** and select the original session ID under **Recent
+  sessions** to inspect it. After a transport error, refresh the dashboard
+  first. Never start a replacement until you have checked the original
+  outcome and any changes to files. A missing acknowledgment is ambiguous.
+- Stopping compute ends all sessions. Final status is available only if
+  observed before shutdown. The controller records metadata in
+  `~/.fencel-local/sessions-<sandbox-id>.json`. Read the latest entry with
+  `jq '.entries[-1]' FILE`. Session output is ephemeral. See the
+  [execution contract](adr/0006-local-execution.md) for limits and recovery.
+
 ## State and recovery
 
 The private controller owns a directory lock and writes
@@ -81,8 +111,8 @@ establish current runtime state on a disconnected target.
   journal repair. Unknown schema versions are rejected without rewriting.
 - This first schema keeps 12 recent events, at most 12 outstanding resources
   and 64 total creation IDs including tombstones. Larger histories, schema
-  upgrades and volume quotas need further work. Imported projects are data
-  only. No user code executes. The unsigned view has no production OS
+  upgrades and volume quotas need further work. Only run reviewed code.
+  The unsigned view has no production OS
   isolation. See the
   [security policy](security-v1.md) before expanding the workload.
 
@@ -95,7 +125,7 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 ```
 
 With the explicit environment above and both verified local images available,
-run the lifecycle, transfer, credential and gateway tests against disposable
+run the lifecycle, execution, transfer, credential and gateway tests against disposable
 resources. The credential tests need permission to create a temporary
 macOS Keychain. They do not open the user's login Keychain.
 

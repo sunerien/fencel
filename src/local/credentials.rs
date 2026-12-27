@@ -152,6 +152,11 @@ impl<E: Engine> Runtime<E> {
     fn eligible(&self, slot: SecretRef, r: &Resource) -> bool {
         slot.workspace() == r.name
             && r.phase == Phase::Running
+            // Never deliver a secret to a shared UID after admitting arbitrary code.
+            && matches!(
+                self.store.read_bounded(&execution::filename(r.id), 1),
+                Ok(None)
+            )
             && (slot.purpose() == Purpose::Api || r.template == Template::Assistant)
             && self
                 .book

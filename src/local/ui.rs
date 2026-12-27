@@ -1,6 +1,7 @@
 //! One inherited private channel for the local development view. No listeners.
 mod keys;
 mod settings;
+mod terminal;
 use super::transfer::{Failure, Files, Grant, Page};
 use super::*;
 use crate::{
@@ -16,6 +17,8 @@ use std::{
     process::{Command, ExitCode, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(test)]
+pub(super) use terminal::exercise_terminal;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +29,8 @@ struct Request {
     generation: u64,
     after: u64,
     action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<execution::Payload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<network::Profile>,
 }
@@ -40,6 +45,8 @@ pub(super) struct Snapshot {
     pub(super) error: Option<Code>,
     done: bool,
     file: Option<Page>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<Result<execution::Page, execution::Fault>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,6 +144,34 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if let Action::Execution { id, op } = req.action {
+        run.confirmation = None;
+        run.review = None;
+        run.gateway_preview = None;
+        run.credential_review = None;
+        let reply = if req.generation == run.book.generation
+            && req.after == run.book.seq
+            && req.draft.is_none()
+        {
+            run.execute(id, op, req.payload)
+        } else {
+            Err(execution::Fault::Denied)
+        };
+        return ipc::send(
+            socket,
+            &Snapshot {
+                request,
+                generation: run.book.generation,
+                seq: run.book.seq,
+                execution: Some(reply),
+                done: true,
+                ..Default::default()
+            },
+        );
+    }
+    if req.payload.is_some() {
+        return Ok(());
+    }
     if let Action::Credential { slot, op } = req.action
         && req.generation == run.book.generation
         && req.after == run.book.seq
@@ -257,6 +292,7 @@ pub(super) struct Client {
     request: u64,
     pub(super) state: Snapshot,
     pending: bool,
+    terminal: terminal::State,
     transfer: bool,
     credential_pending: bool,
     network_op: Option<NetOp>,
@@ -280,6 +316,7 @@ impl Client {
             request: 0,
             state: Snapshot::default(),
             pending: false,
+            terminal: terminal::State::default(),
             transfer: false,
             credential_pending: false,
             network_op: None,
@@ -324,6 +361,14 @@ impl Client {
             generation: self.state.generation,
             after: self.state.seq,
             action,
+            payload: if let Action::Execution { id, op } = action {
+                self.terminal.polling = matches!(op, execution::Op::Read { .. });
+                self.terminal.id = id;
+                self.terminal.payload.take()
+            } else {
+                self.terminal.polling = false;
+                None
+            },
             draft,
         };
         ipc::send(&self.socket, &req).map_err(|_| Code::Unavailable)?;
@@ -355,6 +400,13 @@ impl Client {
                 return Err(Code::SnapshotRequired);
             }
             self.pending = !msg.done;
+            if let Some(Ok(page)) = &msg.execution {
+                self.terminal.accept(page);
+            } else if msg.execution.is_some() {
+                self.terminal.failed();
+            } else {
+                self.terminal = terminal::State::default();
+            }
             self.state = msg;
             self.clock = Instant::now();
         }
@@ -380,12 +432,22 @@ impl Client {
                 generation: self.state.generation,
                 after: self.state.seq,
                 action,
+                payload: None,
                 draft: None,
             },
         )
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if let Some(page) = &self.state.execution {
+            return self.terminal.panel(
+                ui,
+                page,
+                self.pending,
+                self.clock.elapsed(),
+                self.state.error.is_some(),
+            );
+        }
         if self.pending && self.credential_pending {
             ui.heading("Waiting for Keychain");
             ui.text("Use the native Fencel dialog if prompted. No automatic retry.");
@@ -620,6 +682,12 @@ impl Client {
                         {
                             action = Some(NetOp::load(row.profile));
                         }
+                        if !self.pending && ui.button("Terminal").small().outline().clicked() {
+                            action = Some(Action::Execution {
+                                id,
+                                op: execution::Op::List,
+                            });
+                        }
                     });
                     if self.pending {
                         continue;
@@ -722,15 +790,21 @@ impl App for Client {
             self.pending = false;
             self.state.error = Some(e)
         }
-        let watch = self.state.settings.is_none()
+        let watch = self.state.execution.is_none()
+            && self.state.settings.is_none()
             && self.state.credential.is_none()
             && !self.state.rows.is_empty()
             && self.state.error.is_none()
             && self.state.confirm.is_none();
-        if awaiting_reply && !self.pending && watch {
+        if awaiting_reply && !self.pending && (watch || self.state.execution.is_some()) {
+            let delay = if watch {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(300)
+            };
             let wake = ui.waker();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(delay);
                 wake.wake();
             });
         }
@@ -1008,6 +1082,7 @@ pub(super) fn check_cancel(run: &mut Runtime<Docker>, id: u64) {
             request: 1,
             generation: run.book.generation,
             after: run.book.seq,
+            payload: None,
             action: Action::Files { op: Files::Cancel },
             draft: None,
         },

@@ -12,8 +12,9 @@ use std::{
 
 const TEMP: &str = "rw,nodev,nosuid,size=64m,mode=0700,uid=10001,gid=10001";
 const CLAUDE: &str = "rw,nodev,nosuid,size=8m,mode=0700,uid=10001,gid=10001";
-// The synthetic task is idle for at most 15 minutes. No interactive shell or model.
-const TASK: &str = "import signal,sys; signal.signal(signal.SIGTERM,lambda *_:sys.exit(0)); signal.signal(signal.SIGALRM,lambda *_:sys.exit(0)); signal.alarm(900); signal.pause()";
+// Continue to recognize pre-session sandboxes for recovery and removal.
+const TASK: &str = include_str!("../../runtime/execution.py");
+const LEGACY_TASK: &str = "import signal,sys; signal.signal(signal.SIGTERM,lambda *_:sys.exit(0)); signal.signal(signal.SIGALRM,lambda *_:sys.exit(0)); signal.alarm(900); signal.pause()";
 const HEALTH: &str = r#"import os
 from pathlib import Path
 assert os.getuid()==os.getgid()==10001 and os.getcwd()=='/workspace'
@@ -196,7 +197,8 @@ impl Docker {
         if !clean_environment(&c["Env"])
             || c["User"] != "10001:10001"
             || c["WorkingDir"] != "/workspace"
-            || c["Cmd"] != json!(["python3", "-I", "-c", TASK])
+            || (c["Cmd"] != json!(["python3", "-I", "-c", TASK])
+                && c["Cmd"] != json!(["python3", "-I", "-c", LEGACY_TASK]))
             || h["NetworkMode"] != "none"
             || h["LogConfig"]["Type"] != "none"
             || h["Privileged"] != false
@@ -261,6 +263,23 @@ impl Engine for Docker {
             return Err(Code::Denied);
         }
         Ok(())
+    }
+    #[cfg(feature = "local-runtime")]
+    fn session_worker(&self, r: &Resource) -> Result<Command, Code> {
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            "--user",
+            "10001:10001",
+            r.container.as_deref().ok_or(Code::Denied)?,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/execution_client.py"),
+        ]);
+        Ok(cmd)
     }
     #[cfg(feature = "local-runtime")]
     fn credential_worker(&self, r: &Resource) -> Result<Command, Code> {
