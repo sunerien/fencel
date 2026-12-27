@@ -6,6 +6,10 @@ image to run a fixed offline readiness task. It exercises the lifecycle
 in [issue #7](https://github.com/sunerien/fencel/issues/7).
 [Reviewed file transfers](workspace-transfers.md) and
 [Mac network diagnostics](adr/0002-local-network-profiles.md) are available.
+An opt-in [API status gateway](adr/0003-status-gateway.md) lets a running
+workspace request one credential-free check through the controller.
+A separate [HTTPS GET policy](adr/0004-local-egress.md) allows a single
+reviewed request to one exact registry or user destination per grant.
 The optional settings panel can test a saved route without granting the guest
 network access. Desktop access, user commands, model generation and credentials
 remain disabled.
@@ -34,7 +38,8 @@ never pulls an image or resolves a tag.
 1. Choose Studio or Scratch and an image. **Create sandbox** reserves the
    slot, creates a private named Docker volume and starts the task. The
    controller checks the mount policy, UID/GID, loopback-only interface,
-   read-only root and actual cgroup limits before showing Running.
+   read-only root and actual cgroup limits. It requires all nine Linux
+   egress denials and verifies any selected gateway before showing Running.
 2. The task exits after 15 minutes or on **Stop**. Closing the window
    does not signal the guest. Relaunch with the same parameters to inspect
    it. **Refresh** reconciles the selected engine with the local journal.
@@ -83,19 +88,20 @@ establish current runtime state on a disconnected target.
 ## Local checks
 
 ```sh
+python3 -I -B -m unittest discover -s runtime
 cargo test --workspace --locked --offline --all-features
 cargo clippy --workspace --locked --offline --all-features --all-targets -- -D warnings
 ```
 
 With the explicit environment above and the development image available,
-run the two lifecycle tests against disposable resources.
+run the lifecycle and gateway tests against disposable resources.
 
 ```sh
-cargo test --locked --offline --features local-runtime local::tests::live_ -- --ignored --nocapture
+cargo test --locked --offline -p fencel --all-features local:: -- --ignored --nocapture --test-threads=1
 ```
 
-One drives the CPUI controls offscreen through a private socket. The other
-reattaches, stops and removes compute, then reads a synthetic file through
-a read-only volume mount before confirming deletion. After interrupted
-tests, inspect the exact IDs and ownership labels before cleanup. Do not
-prune unrelated Docker resources.
+These tests drive the CPUI controls offscreen, reattach to existing compute,
+read a synthetic file through a read-only volume mount and verify egress
+denials on two workspaces with different policies. They use no provider keys.
+After interrupted tests, inspect the exact IDs and ownership labels before
+cleanup. Do not prune unrelated Docker resources.

@@ -228,6 +228,56 @@ impl Docker {
 
 impl Engine for Docker {
     #[cfg(feature = "local-runtime")]
+    fn verify_isolation(&self, r: &Resource) -> Result<(), Code> {
+        // observe() already verified this exact container and its loopback-only namespace.
+        let cid = r.container.as_deref().ok_or(Code::Denied)?;
+        let output = self.command(&[
+            "exec",
+            cid,
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/check_egress.py"),
+        ])?;
+        const CASES: &str =
+            "direct private metadata ipv6 udp dns alternate-proxy without-proxy changed-proxy";
+        let mut lines = output.lines();
+        for case in CASES.split_whitespace() {
+            if lines.next().and_then(|s| s.strip_prefix("denied ")) != Some(case) {
+                return Err(Code::Denied);
+            }
+            // Only report a trusted category, never echo process output.
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "egress-check", "at": now(), "revision": r.profile,
+                    "case": case, "result": "denied"
+                })
+            );
+        }
+        if lines.next().is_some() {
+            return Err(Code::Denied);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "local-runtime")]
+    fn gateway(&self, r: &Resource) -> Result<Command, Code> {
+        let cid = r.container.as_deref().ok_or(Code::Denied)?;
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            cid,
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            network::GUEST,
+        ]);
+        Ok(cmd)
+    }
+    #[cfg(feature = "local-runtime")]
     fn transfer(&self, r: &Resource, write: bool, option: &str) -> Result<Command, Code> {
         self.context()?;
         if !self.volume(r)? || r.image != r.template.config() {

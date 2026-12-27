@@ -220,6 +220,11 @@ def smoke(identity, owner, assistant):
 
     print("Startup and lifecycle checks", flush=True)
     run("python3", "-I", "-c", (HERE / "guest.py").read_text())
+    events = run("python3", "-I", "-B", "-c", (HERE / "check_egress.py").read_text())
+    cases = "direct private metadata ipv6 udp dns alternate-proxy without-proxy changed-proxy"
+    if events.splitlines() != [f"denied {case}" for case in cases.split()]:
+        raise ValueError("incomplete egress checks")
+    print(events, flush=True)
     versions = [
         run("git", "--version"),
         run("python3", "-V"),

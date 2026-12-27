@@ -1,4 +1,4 @@
-//! Host routing intent. No profile can grant a container network access.
+//! Host routing and versioned gateway operations. Container sockets stay isolated.
 use super::*;
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -11,6 +11,8 @@ pub(super) enum NetOp {
     Load { revision: u8 },
     Save { revision: u8, expected: u8 },
     Test { revision: u8, site: Site },
+    Review { id: u64, revision: u8 },
+    Gateway { id: u64, revision: u8 },
     Cancel,
 }
 
@@ -52,10 +54,34 @@ impl Budget {
     }
 }
 
+// Version the exact capability. Older revisions never inherit new destinations.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Egress {
+    #[default]
+    Offline,
+    ModelsV1,
+    FetchV1,
+}
+
+impl Egress {
+    pub(super) fn offline(&self) -> bool {
+        *self == Self::Offline
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Egress::offline")]
+    pub egress: Egress,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        serialize_with = "serialize_origin"
+    )]
+    pub origin: String,
     #[serde(serialize_with = "serialize_endpoint")]
     pub endpoint: String,
     pub secret: Option<SecretRef>,
@@ -70,6 +96,8 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             mode: Mode::Offline,
+            egress: Egress::Offline,
+            origin: String::new(),
             endpoint: String::new(),
             secret: None,
             ca: Trust::System,
@@ -119,6 +147,10 @@ pub(super) enum Problem {
     TlsFailure,
     Timeout,
     ProtocolFailure,
+    PolicyDenied,
+    AddressDenied,
+    RedirectDenied,
+    TooLarge,
     InvalidCa,
     Cancelled,
 }
@@ -137,6 +169,25 @@ fn valid_host(host: &str) -> bool {
                 && !part.ends_with('-')
                 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
+}
+
+fn valid_origin(host: &str) -> bool {
+    host.len() <= 128
+        && valid_host(host)
+        && !host.bytes().any(|c| c.is_ascii_uppercase())
+        && host.rsplit_once('.').is_some_and(|(_, tld)| {
+            tld.len() >= 2
+                && tld.bytes().all(|c| c.is_ascii_lowercase())
+                && !matches!(tld, "localhost" | "local" | "internal" | "arpa" | "onion")
+        })
+        && host != "api.anthropic.com"
+}
+
+fn serialize_origin<S: serde::Serializer>(host: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if !valid_origin(host) {
+        return Err(serde::ser::Error::custom("invalid public origin"));
+    }
+    serializer.serialize_str(host)
 }
 
 fn serialize_endpoint<S: serde::Serializer>(
@@ -169,6 +220,17 @@ impl Profile {
     }
 
     pub(super) fn validate(&self) -> Result<(), Problem> {
+        if !(match self.egress {
+            Egress::FetchV1 => valid_origin(&self.origin),
+            _ => self.origin.is_empty(),
+        }) {
+            return Err(Problem::InvalidProfile);
+        }
+        if self.egress != Egress::Offline
+            && (self.mode != Mode::Direct || self.ca != Trust::System || self.attempts != 1)
+        {
+            return Err(Problem::InvalidProfile);
+        }
         let valid = match self.mode {
             Mode::Offline => self == &Self::default(),
             Mode::Direct => self.endpoint.is_empty() && !self.bypass && self.secret.is_none(),
@@ -254,3 +316,67 @@ impl<E: Engine> Runtime<E> {
 mod probe;
 #[cfg(feature = "local-runtime")]
 pub(super) use probe::*;
+
+#[cfg(feature = "local-runtime")]
+mod gateway;
+#[cfg(feature = "local-runtime")]
+pub(super) use gateway::{GUEST, audit, verify_gateway};
+
+#[cfg(all(test, feature = "local-runtime"))]
+pub(super) use gateway::fixture_delivery;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_rules_require_one_exact_public_dns_origin() {
+        let mut p = Profile {
+            mode: Mode::Direct,
+            egress: Egress::FetchV1,
+            ..Profile::default()
+        };
+        for host in [
+            "",
+            "a",
+            "api.anthropic.com",
+            "localhost",
+            "a.localhost",
+            "router.local",
+            "host.internal",
+            "*.example.org",
+            "example.org:443",
+            "https://example.org",
+            "Example.org",
+            "example.org.",
+            "example.org/path",
+            "api.example.org\n",
+            "name:secret@invalid.test",
+            "123.456",
+            "0x7f.0x0.0x0.0x1",
+            "127.0.0.1",
+            "[::1]",
+            "169.254.169.254",
+            "home.arpa",
+        ] {
+            p.origin = host.into();
+            assert_eq!(p.validate(), Err(Problem::InvalidProfile), "{host}");
+            if !host.is_empty() {
+                assert!(serde_json::to_vec(&p).is_err());
+            }
+        }
+        for host in ["registry.npmjs.org", "packages.example.org", "example.test"] {
+            p.origin = host.into();
+            p.validate().unwrap();
+            assert_eq!(
+                p,
+                serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap()
+            );
+        }
+        p.egress = Egress::Offline;
+        assert!(p.validate().is_err());
+        p.egress = Egress::FetchV1;
+        p.ca = Trust::LocalPem;
+        assert!(p.validate().is_err());
+    }
+}

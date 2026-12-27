@@ -212,6 +212,16 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn verify_isolation(&self, r: &Resource) -> Result<(), Code>;
+    #[cfg(feature = "local-runtime")]
+    fn verify_gateway(&self, r: &Resource) -> Result<(), Code> {
+        network::verify_gateway(self.gateway(r)?.arg("verify")).map_err(|_| Code::Unavailable)
+    }
+    #[cfg(feature = "local-runtime")]
+    fn gateway(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
     fn transfer(&self, _: &Resource, _: bool, _: &str) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
@@ -236,6 +246,8 @@ struct Runtime<E> {
     publish: Option<Publisher>,
     #[cfg(feature = "local-runtime")]
     review: Option<transfer::Review>,
+    #[cfg(feature = "local-runtime")]
+    gateway_preview: Option<(u64, u8, u64, std::time::Instant)>,
     stalled: bool,
 }
 
@@ -276,6 +288,8 @@ impl<E: Engine> Runtime<E> {
             publish: None,
             #[cfg(feature = "local-runtime")]
             review: None,
+            #[cfg(feature = "local-runtime")]
+            gateway_preview: None,
             stalled: false,
         })
     }
@@ -492,14 +506,44 @@ impl<E: Engine> Runtime<E> {
             };
         }
         let mut seen = self.engine.observe(&r)?;
-        if seen == Observed::Unhealthy {
+        let failure = match &seen {
+            Observed::Unhealthy => Some(Code::Unavailable),
+            #[cfg(feature = "local-runtime")]
+            Observed::Running(_)
+                if r.phase == Phase::Starting && self.engine.verify_isolation(&r).is_err() =>
+            {
+                Some(Code::IsolationUnavailable)
+            }
+            #[cfg(feature = "local-runtime")]
+            Observed::Running(_)
+                if r.phase == Phase::Starting
+                    && self
+                        .book
+                        .profile(r.profile)
+                        .map_err(|_| Code::InvalidState)?
+                        .egress
+                        != network::Egress::Offline
+                    && self.engine.verify_gateway(&r).is_err() =>
+            {
+                Some(Code::GatewayUnavailable)
+            }
+            _ => None,
+        };
+        if let Some(error) = failure {
+            #[cfg(feature = "local-runtime")]
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"readiness", "at": now(), "revision": r.profile, "result": error
+                })
+            );
             self.engine.stop(&r)?;
             self.engine.remove(&r)?;
             if self.engine.observe(&r)? != Observed::Absent {
                 return Err(Code::Unavailable);
             }
             self.record(id, Phase::Retained)?;
-            return Err(Code::Unavailable);
+            return Err(error);
         }
         if let Observed::Running(started) = &seen
             && (r.phase == Phase::Deleting
