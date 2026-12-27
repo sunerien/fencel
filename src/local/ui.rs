@@ -1,4 +1,5 @@
 //! One inherited private channel for the local development view. No listeners.
+mod keys;
 mod settings;
 use super::transfer::{Failure, Files, Grant, Page};
 use super::*;
@@ -41,6 +42,8 @@ pub(super) struct Snapshot {
     file: Option<Page>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) credential: Option<Result<credentials::Page, credentials::Fault>>,
 }
 // Only send fields displayed in the activity list. Keep a full dashboard
 // within the macOS local datagram budget even with 12 revision references.
@@ -134,6 +137,15 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if let Action::Credential { slot, op } = req.action
+        && req.generation == run.book.generation
+        && req.after == run.book.seq
+        && req.draft.is_none()
+    {
+        run.gateway_preview = None;
+        return keys::reply(socket, run, req, slot, op);
+    }
+    run.credential_review = None;
     if let Action::Network { op } = req.action
         && req.generation == run.book.generation
         && req.after == run.book.seq
@@ -177,6 +189,14 @@ fn controller() -> Result<(), Code> {
     let root = std::env::home_dir()
         .ok_or(Code::InvalidConfig)?
         .join(".fencel-local");
+    rustix::process::setrlimit(
+        rustix::process::Resource::Core,
+        rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .map_err(|_| Code::Unavailable)?;
     let mut run = Runtime::open(&root, Docker::selected()?)?;
     let grant = random()?;
     let mut last = 0;
@@ -238,6 +258,7 @@ pub(super) struct Client {
     pub(super) state: Snapshot,
     pending: bool,
     transfer: bool,
+    credential_pending: bool,
     network_op: Option<NetOp>,
     drafts: settings::Drafts,
     next: (u8, network::Route, network::Egress),
@@ -260,6 +281,7 @@ impl Client {
             state: Snapshot::default(),
             pending: false,
             transfer: false,
+            credential_pending: false,
             network_op: None,
             drafts: settings::Drafts::default(),
             next: (0, network::Route::Offline, network::Egress::Offline),
@@ -288,6 +310,7 @@ impl Client {
             Action::Network { op } => Some(op),
             _ => None,
         };
+        self.credential_pending = matches!(action, Action::Credential { .. });
         self.transfer = matches!(action, Action::Files { .. });
         if self.transfer {
             self.hidden = false;
@@ -336,7 +359,12 @@ impl Client {
             self.clock = Instant::now();
         }
         if self.pending
-            && self.clock.elapsed() > Duration::from_secs(if self.transfer { 180 } else { 45 })
+            && self.clock.elapsed()
+                > Duration::from_secs(if self.transfer || self.credential_pending {
+                    180
+                } else {
+                    45
+                })
         {
             return Err(Code::Unavailable);
         }
@@ -358,6 +386,11 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if self.pending && self.credential_pending {
+            ui.heading("Waiting for Keychain");
+            ui.text("Use the native Fencel dialog if prompted. No automatic retry.");
+            return None;
+        }
         if self.pending
             && let Some(op) = self.network_op
         {
@@ -398,6 +431,12 @@ impl Client {
         }
         if !self.pending
             && self.state.error.is_none()
+            && let Some(page) = &self.state.credential
+        {
+            return keys::panel(ui, page);
+        }
+        if !self.pending
+            && self.state.error.is_none()
             && let Some(settings) = &mut self.state.settings
         {
             return settings.panel(ui, &mut self.next, &mut self.drafts);
@@ -428,6 +467,9 @@ impl Client {
             .justify_between()
             .children(|ui| {
                 ui.text("Local sandboxes").text_size(28).font_bold();
+                if !self.pending && ui.button("Credentials").outline().clicked() {
+                    action = Some(keys::open(self.name));
+                }
                 if !self.pending && ui.button("Network settings").outline().clicked() {
                     action = Some(NetOp::load(self.next.0));
                 }
@@ -681,6 +723,7 @@ impl App for Client {
             self.state.error = Some(e)
         }
         let watch = self.state.settings.is_none()
+            && self.state.credential.is_none()
             && !self.state.rows.is_empty()
             && self.state.error.is_none()
             && self.state.confirm.is_none();

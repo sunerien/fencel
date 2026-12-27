@@ -198,6 +198,7 @@ impl Docker {
             || c["WorkingDir"] != "/workspace"
             || c["Cmd"] != json!(["python3", "-I", "-c", TASK])
             || h["NetworkMode"] != "none"
+            || h["LogConfig"]["Type"] != "none"
             || h["Privileged"] != false
             || h["ReadonlyRootfs"] != true
             || h["CapDrop"] != json!(["ALL"])
@@ -260,6 +261,24 @@ impl Engine for Docker {
             return Err(Code::Denied);
         }
         Ok(())
+    }
+    #[cfg(feature = "local-runtime")]
+    fn credential_worker(&self, r: &Resource) -> Result<Command, Code> {
+        let cid = r.container.as_deref().ok_or(Code::Denied)?;
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            "--user",
+            "10001:10001",
+            cid,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/credential.py"),
+        ]);
+        Ok(cmd)
     }
     #[cfg(feature = "local-runtime")]
     fn gateway(&self, r: &Resource) -> Result<Command, Code> {

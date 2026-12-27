@@ -1,0 +1,74 @@
+# Fencel
+
+[![CI](https://github.com/sunerien/fencel/actions/workflows/ci.yml/badge.svg)](https://github.com/sunerien/fencel/actions/workflows/ci.yml) · [Local runtime](docs/local-runtime.md) · [Security](SECURITY.md)
+
+Fencel is a macOS GUI Alpha for creating and inspecting local Linux sandboxes.
+The default window simulates a workspace. The optional Docker build runs
+an offline readiness task, checks isolation and supports reviewed file copies.
+
+## Try the GUI
+
+On an Apple Silicon Mac with Xcode command line tools and Rust installed via
+rustup, run this from the repository root.
+
+```sh
+cargo run --locked
+```
+
+Check for **MOCK MODE**, select **Development** and click **Create sample**.
+The controller saves simulated progress in `~/.fencel-alpha`. This flow needs
+no Docker engine or provider account. See the [GUI guide](docs/gui-alpha.md)
+for recovery and configuration.
+
+## Work with a local sandbox
+
+Follow the [local launch instructions](docs/local-runtime.md#launch) to select
+a trusted Linux ARM64 Docker engine and a verified [image](runtime/README.md).
+The controller writes private state under `~/.fencel-local` and keeps project
+copies in Docker volumes. **Stop** preserves files. Review the
+[export preview](docs/workspace-transfers.md) before copying anything back.
+
+The guest starts with direct networking disabled. [Mac route tests](docs/adr/0002-local-network-profiles.md)
+and [approved gateway requests](docs/adr/0004-local-egress.md) can contact
+external services. The credential check below makes no network request.
+
+## Manage API keys
+
+Use **Credentials** in the local build. Choose a workspace and either
+**Independent API** or **Claude Code key**. Add or replace a key only in the
+native secure field. The controller stores it in the default macOS Keychain.
+The view shows scope, availability and a short fingerprint. Use synthetic
+data for development. Keep subscription logins, proxy passwords and SSH
+identities out of these fields.
+
+- **Review delivery** authorizes one offline check in the displayed sandbox.
+  The controller, Keychain, Docker transport, receiving process and principals
+  with equivalent access may see the key. Do not authorize delivery to
+  untrusted code. The check cannot establish provider access.
+- **Replace key** changes future sessions. **Review revocation** lists the
+  affected sandbox and profile before local deletion. The next check needs
+  a new key. Revoke old or exposed keys at the provider immediately.
+- **Billing belongs to the API account owner.** Use a separate quota-limited
+  key for any approved live test. Stopping work, deleting a local reference
+  or removing logs cannot reverse charges for submitted requests.
+- Credential worker output is discarded. Terminal output, tool logs, file
+  previews, project files and crash reports can contain private user content.
+  Filters cannot detect every secret. Keep these artifacts private. On
+  suspected exposure, stop affected work, disable exports and follow the
+  [incident policy](SECURITY.md).
+
+If Keychain access fails, unlock the original default Keychain and verify
+the selected local engine. If a review expires, reopen it. See
+[credential handling](docs/adr/0005-local-credentials.md) for access limits,
+recovery and verification.
+
+## Development
+
+The unsigned build does not support untrusted workloads, live Claude
+sessions, remote hosts or an interactive guest desktop yet. Check the
+[architecture](docs/adr/0001-local-sandbox.md) and [threat model](docs/security-v1.md)
+before changing those boundaries.
+
+Run the [local checks](docs/local-runtime.md#local-checks) before submitting
+a change and include the linked issue and test evidence. Keep private
+security reports out of public issues. Licensed under [Apache 2.0](LICENSE).

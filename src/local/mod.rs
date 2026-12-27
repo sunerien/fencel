@@ -1,5 +1,7 @@
 //! Opt-in local lifecycle. The controller owns the engine and durable state.
 #[cfg(feature = "local-runtime")]
+mod credentials;
+#[cfg(feature = "local-runtime")]
 mod transfer;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
@@ -45,6 +47,11 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Credential {
+        slot: credentials::SecretRef,
+        op: credentials::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Files {
         op: transfer::Files,
@@ -212,6 +219,10 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn credential_worker(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
     fn verify_isolation(&self, r: &Resource) -> Result<(), Code>;
     #[cfg(feature = "local-runtime")]
     fn verify_gateway(&self, r: &Resource) -> Result<(), Code> {
@@ -246,6 +257,8 @@ struct Runtime<E> {
     publish: Option<Publisher>,
     #[cfg(feature = "local-runtime")]
     review: Option<transfer::Review>,
+    #[cfg(feature = "local-runtime")]
+    credential_review: Option<credentials::Permit>,
     #[cfg(feature = "local-runtime")]
     gateway_preview: Option<(u64, u8, u64, std::time::Instant)>,
     stalled: bool,
@@ -288,6 +301,8 @@ impl<E: Engine> Runtime<E> {
             publish: None,
             #[cfg(feature = "local-runtime")]
             review: None,
+            #[cfg(feature = "local-runtime")]
+            credential_review: None,
             #[cfg(feature = "local-runtime")]
             gateway_preview: None,
             stalled: false,
@@ -360,7 +375,9 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Files { .. } | Action::Network { .. } => Err(Code::Denied),
+            Action::Files { .. } | Action::Network { .. } | Action::Credential { .. } => {
+                Err(Code::Denied)
+            }
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {

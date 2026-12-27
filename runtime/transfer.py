@@ -11,6 +11,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import stat
@@ -21,6 +22,7 @@ FILE_LIMIT = 2 * 1024 * 1024
 TOTAL_LIMIT = 16 * 1024 * 1024
 ENTRY_LIMIT = 2048
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+MODEL_KEY = re.compile(rb"sk-ant-[a-zA-Z0-9_.-]{12,}")
 PRIVATE = {
     ".git",
     ".ssh",
@@ -44,6 +46,8 @@ PRIVATE = {
     ".fencel-alpha",
     ".fencelignore",
     "credentials.json",
+    ".credentials.json",
+    "keychains",
     "node_modules",
 }
 KEYS = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss")
@@ -61,6 +65,8 @@ def require(ok):
 def component(name):
     require(isinstance(name, str) and 0 < len(name.encode()) <= 255)
     key = unicodedata.normalize("NFKC", name).casefold()
+    # Even the names of skipped files appear in the review.
+    require(not MODEL_KEY.search(key.encode()))
     require(key not in ("", ".", "..") and not key.endswith((" ", ".")))
     require(all(c not in "/\\:" and not unicodedata.category(c).startswith("C") for c in key))
     return key
@@ -70,6 +76,7 @@ def excluded(key):
     return (
         key in PRIVATE
         or key.startswith((".env", ".fencel-stage-", *KEYS))
+        or ".keychain" in key
         or key.endswith((".pem", ".key", ".p12", ".pfx", ".ppk", ".jks"))
     )
 
@@ -123,7 +130,11 @@ def contents(fd, name, info):
 
 
 def private_key(data):
-    return b"PRIVATE KEY-----" in data or data.startswith(b"PuTTY-User-Key-File-")
+    return (
+        b"PRIVATE KEY-----" in data
+        or data.startswith(b"PuTTY-User-Key-File-")
+        or MODEL_KEY.search(data) is not None
+    )
 
 
 def scan(root, hidden):
