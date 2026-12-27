@@ -13,7 +13,7 @@ pub(in crate::local) enum Finding {
     Failure(Problem),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::local) enum Stage {
     Dns,
     Tcp,
@@ -25,6 +25,8 @@ pub(in crate::local) enum Stage {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::local) struct Report {
+    #[serde(default, skip_serializing)]
+    pub durations: std::collections::BTreeMap<Stage, u32>,
     pub code: Finding,
     pub attempt: u8,
     pub passed: Vec<Stage>,
@@ -99,6 +101,7 @@ impl<E: Engine> Runtime<E> {
             Route::Offline => {
                 return Ok((
                     Report {
+                        durations: Default::default(),
                         code: Finding::Offline,
                         attempt: 0,
                         passed: vec![],
@@ -130,7 +133,7 @@ impl<E: Engine> Runtime<E> {
         let (connect, read, total) = profile.budget.seconds();
         let mut input = serde_json::json!({
             "proxy":proxy, "ca":ca, "connect":connect,"read":read,"total":total,
-            "attempts":profile.attempts, "gateway":profile.egress != Egress::Offline
+            "timed":true,"attempts":profile.attempts, "gateway":profile.egress != Egress::Offline
         });
         if let Some(request) = request {
             input["origin"] = profile.origin.clone().into();

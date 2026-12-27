@@ -98,10 +98,24 @@ impl State {
     }
 
     pub fn panel(&mut self, ui: &mut Ui<'_>, page: &remote::Page, pending: bool) -> Option<Action> {
-        ui.heading("Execution hosts");
+        let mut open = false;
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.heading("Execution hosts");
+                open = !pending
+                    && self.editing.is_none()
+                    && page.draft.is_none()
+                    && ui.button("Diagnostics").outline().clicked();
+            });
         if pending {
             ui.text("Waiting for the controller…");
             return None;
+        }
+        if open {
+            return Some(diagnostics::open(0));
         }
         if let Some(f) = page.fault {
             ui.text(hint(f)).font_medium();

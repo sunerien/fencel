@@ -18,6 +18,7 @@ pub(super) fn reply<E: Engine>(
 ) -> io::Result<()> {
     let timeout = socket.read_timeout()?;
     socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let trace = Trace::new(req.context, req.request);
     let outcome = platform::system().and_then(|vault| {
         run.credential(&vault, slot, op, platform::prompt, &mut || {
             settings::cancelled(socket, &req)
@@ -26,6 +27,25 @@ pub(super) fn reply<E: Engine>(
     socket.set_read_timeout(timeout)?;
     if outcome.is_err() {
         run.credential_review = None;
+    }
+    if op != Op::Show || outcome.is_err() {
+        let change = outcome.as_ref().ok().and_then(|page| page.completed);
+        let id = match change {
+            Some(Change::Check { id }) => Some(id),
+            _ => None,
+        };
+        trace.finish(
+            &run.store,
+            if change == Some(Change::Revoke) {
+                Kind::Revoke
+            } else {
+                Kind::Credential
+            },
+            id,
+            None,
+            None,
+            outcome.as_ref().err().copied().map(Reason::Credentials),
+        );
     }
     // Never log the request, capability token, account, fingerprint, exception or output.
     let action = match op {

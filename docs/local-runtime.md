@@ -63,6 +63,13 @@ never pulls an image or resolves a tag.
    named volume. A crash during deletion requires inspection. The controller
    never replays a purge.
 
+## Diagnostics
+
+Open **Diagnostics** on the dashboard or from Network settings or Hosts.
+Check the selected engine, review failures and choose **Preview report**
+before saving a local copy. See the [diagnostics guide](adr/0011-diagnostics.md)
+for connection tests, redaction, file retention and recovery.
+
 ## Commands and terminals
 
 Use **Terminal** on a running sandbox created with this build. Legacy idle

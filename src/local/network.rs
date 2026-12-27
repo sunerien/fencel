@@ -164,6 +164,51 @@ pub(super) enum Problem {
     Cancelled,
 }
 
+#[cfg(feature = "local-runtime")]
+impl Problem {
+    pub(in crate::local) fn hint(self) -> &'static str {
+        match self {
+            Self::InvalidProfile => {
+                "Use http://host:port only. Remove credentials, paths and query strings."
+            }
+            Self::RemoteLocalhost => {
+                "Remote loopback belongs to the remote host. No request was sent."
+            }
+            Self::UnsupportedTarget => "Use Hosts for remote checks. No request was sent.",
+            Self::MissingCredential => {
+                "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
+            }
+            Self::HistoryFull => "Revision limit reached. Choose an existing revision.",
+            Self::Stale => "Reopen settings and review the latest revision.",
+            Self::Unavailable => {
+                "Check the controller and Python installation, then reopen settings."
+            }
+            Self::PolicyDenied => {
+                "Access blocked. Check the running sandbox and its original policy."
+            }
+            Self::TooLarge => "The response exceeded 1 MiB. No content was delivered.",
+            Self::AddressDenied => "DNS returned a restricted address. No connection was made.",
+            Self::RedirectDenied => "The gateway blocked a redirect. No second request was sent.",
+            Self::DnsFailure => "Check the DNS resolver for the selected first hop.",
+            Self::TcpFailure => "Check connectivity to the selected endpoint.",
+            Self::ProxyRefused => "Check the proxy address, port and CONNECT permission.",
+            Self::ProxyAuthRequired => {
+                "HTTP 407 · Proxy authentication required. Do not enter a password."
+            }
+            Self::Certificate => {
+                "Check the CA and hostname. Certificate verification remains enabled."
+            }
+            Self::TlsFailure => "Check TLS support on the selected route.",
+            Self::Timeout => "Check the route or increase the time budget. No route change.",
+            Self::ProtocolFailure => {
+                "The peer closed the connection or returned an invalid response."
+            }
+            Self::InvalidCa => "Check the private network-ca.pem bundle. No trust fallback.",
+            Self::Cancelled => "Probe stopped. No profile changes.",
+        }
+    }
+}
+
 pub(super) fn valid_host(host: &str) -> bool {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;

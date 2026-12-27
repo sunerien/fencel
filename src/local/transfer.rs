@@ -289,7 +289,7 @@ fn write(cmd: Command, rows: &[Item], pulse: &mut Pulse) -> TransferResult<()> {
     worker(cmd, Some(rows), pulse).map(|_| ())
 }
 pub(super) struct Review {
-    id: u64,
+    pub(super) id: u64,
     token: u64,
     started: Instant,
     import: bool,

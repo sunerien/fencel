@@ -1,4 +1,5 @@
 //! One inherited private channel for the local development view. No listeners.
+mod diagnostics;
 mod hosts;
 #[cfg(test)]
 pub(super) use hosts::exercise_hosts;
@@ -16,6 +17,7 @@ use crate::{
     view::{header, panel, theme},
 };
 use cpui::{App, Color, Ui};
+use doctor::events::{self, Error as Reason, Kind, Trace};
 use network::NetOp;
 use settings::Settings;
 use std::{
@@ -48,6 +50,8 @@ struct Request {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Result<doctor::Page, Code>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resources: Option<Result<resources::Page, Code>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +182,21 @@ pub(super) fn serve<E: Engine>(
     let wrong_context = req.context != run.hosts.id()
         || (run.hosts.id() != 0 && req.generation != selected.generation);
     let stale = run.hosts.stale();
+    if let Action::Doctor { op } = req.action
+        && valid
+        && diagnostics::clean(&req)
+    {
+        run.hosts.invalidate();
+        return if let Some(c) = run.hosts.active.as_mut() {
+            diagnostics::reply(socket, &mut c.run, req, stale, op)
+        } else {
+            diagnostics::reply(socket, run, req, false, op)
+        };
+    }
+    run.doctor.invalidate();
+    if let Some(c) = run.hosts.active.as_mut() {
+        c.run.doctor.invalidate()
+    }
     if host.is_some()
         || wrong_context
         || req.host.is_some()
@@ -199,6 +218,7 @@ pub(super) fn serve<E: Engine>(
         } else {
             remote::Op::List
         };
+        let trace = Trace::new(req.context, request);
         let mut page = run.hosts.handle(&run.store, op, req.host);
         if !accepted {
             page.fault = Some(if stale {
@@ -206,6 +226,24 @@ pub(super) fn serve<E: Engine>(
             } else {
                 remote::Fault::Conflict
             })
+        }
+        if op != remote::Op::List || page.fault.is_some() {
+            Trace {
+                context: if page.selected != 0 {
+                    page.selected
+                } else {
+                    page.active
+                },
+                ..trace
+            }
+            .finish(
+                &run.store,
+                Kind::Host,
+                None,
+                None,
+                None,
+                page.fault.map(Reason::Ssh),
+            );
         }
         let book = run.hosts.active.as_ref().map_or(&run.book, |c| &c.run.book);
         return ipc::send(
@@ -244,6 +282,7 @@ fn serve_selected<E: Engine>(
     req: Request,
 ) -> io::Result<()> {
     let request = req.request;
+    let trace = Trace::new(req.context, request);
     if let Action::Resources { op } = req.action {
         let plan = run.cleanup.take();
         clear_reviews(run);
@@ -258,6 +297,14 @@ fn serve_selected<E: Engine>(
         } else {
             Err(Code::Denied)
         };
+        if matches!(op, resources::Op::Confirm { .. }) {
+            let error = match &page {
+                Err(e) => Some(Reason::Runtime(*e)),
+                Ok(resources::Page::Finished { failed: 1.., .. }) => Some(Reason::Partial),
+                _ => None,
+            };
+            trace.finish(&run.store, Kind::Cleanup, None, None, None, error);
+        }
         return ipc::send(
             socket,
             &Snapshot {
@@ -295,6 +342,16 @@ fn serve_selected<E: Engine>(
             run.api_service.clear();
             Err(api::Fault::Denied)
         };
+        if let Some((kind, session, error)) = events::api_event(op, &page) {
+            trace.finish(
+                &run.store,
+                kind,
+                Some(id),
+                session,
+                run.book.get(id).ok().map(|r| r.profile),
+                error,
+            );
+        }
         return ipc::send(
             socket,
             &Snapshot {
@@ -324,6 +381,16 @@ fn serve_selected<E: Engine>(
         } else {
             Err(execution::Fault::Denied)
         };
+        if let Some((kind, session, error)) = events::execution_event(op, &reply) {
+            trace.finish(
+                &run.store,
+                kind,
+                Some(id),
+                session,
+                run.book.get(id).ok().map(|r| r.profile),
+                error,
+            );
+        }
         return ipc::send(
             socket,
             &Snapshot {
@@ -383,6 +450,23 @@ fn serve_selected<E: Engine>(
         run.apply(req.action)
     };
     run.publish = None;
+    let operation = match req.action {
+        Action::Create { id, .. } => Some((Kind::Create, Some(id))),
+        Action::Stop { id } => Some((Kind::Stop, Some(id))),
+        Action::Purge { id, .. } => Some((Kind::Purge, Some(id))),
+        Action::Refresh if result.is_err() => Some((Kind::Refresh, None)),
+        _ => None,
+    };
+    if let Some((kind, id)) = operation {
+        trace.finish(
+            &run.store,
+            kind,
+            id,
+            None,
+            id.and_then(|i| run.book.get(i).ok().map(|r| r.profile)),
+            result.err().map(Reason::Runtime),
+        );
+    }
     let mut reply = Snapshot::at(&run.book, request);
     reply.done = true;
     reply.error = result.err();
@@ -395,6 +479,14 @@ fn notify_disconnect<E: Engine>(socket: &UnixDatagram, run: &mut Runtime<E>) -> 
     if run.hosts.disconnected() {
         let page = run.hosts.handle(&run.store, remote::Op::List, None);
         if let Some(c) = run.hosts.active.as_mut() {
+            Trace::new(page.active, 0).finish(
+                &c.run.store,
+                Kind::Disconnect,
+                None,
+                None,
+                None,
+                Some(Reason::Ssh(remote::Fault::Stale)),
+            );
             clear_reviews(&mut c.run);
             let book = &c.run.book;
             ipc::send(
@@ -425,7 +517,8 @@ fn controller() -> Result<(), Code> {
         },
     )
     .map_err(|_| Code::Unavailable)?;
-    let mut run = Runtime::open(&root, Docker::selected()?)?;
+    let mut run = Docker::selected().and_then(|d| Runtime::open(&root, d));
+    let mut startup = diagnostics::Startup::default();
     let grant = random()?;
     let mut last = 0;
     let io_err = |_: io::Error| Code::Unavailable;
@@ -453,8 +546,14 @@ fn controller() -> Result<(), Code> {
                 Err(Code::Unavailable)
             };
         }
-        notify_disconnect(&server, &mut run)?;
-        if let Err(e) = serve(&server, &mut run, grant, &mut last)
+        let served = match &mut run {
+            Ok(runtime) => {
+                notify_disconnect(&server, runtime)?;
+                serve(&server, runtime, grant, &mut last)
+            }
+            Err(error) => startup.serve(&server, grant, &mut last, &root, *error),
+        };
+        if let Err(e) = served
             && !matches!(
                 e.kind(),
                 io::ErrorKind::WouldBlock
@@ -492,6 +591,7 @@ pub(super) struct Client {
     terminal: terminal::State,
     transfer: bool,
     credential_pending: bool,
+    diagnosing: bool,
     network_op: Option<NetOp>,
     drafts: settings::Drafts,
     next: (u8, network::Route, network::Egress),
@@ -519,6 +619,7 @@ impl Client {
             terminal: terminal::State::default(),
             transfer: false,
             credential_pending: false,
+            diagnosing: false,
             network_op: None,
             drafts: settings::Drafts::default(),
             next: (0, network::Route::Offline, network::Egress::Offline),
@@ -547,6 +648,7 @@ impl Client {
             Action::Network { op } => Some(op),
             _ => None,
         };
+        self.diagnosing = matches!(action, Action::Doctor { .. });
         self.credential_pending = matches!(action, Action::Credential { .. });
         self.transfer = matches!(action, Action::Files { .. });
         if self.transfer {
@@ -655,6 +757,7 @@ impl Client {
             && self.clock.elapsed()
                 > Duration::from_secs(
                     if self.transfer
+                        || self.diagnosing
                         || self.credential_pending
                         || self.targets.active != 0
                         || self.state.resources.is_some()
@@ -690,6 +793,22 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if self.pending && self.diagnosing {
+            ui.heading("Running diagnostics");
+            if self.cancelled {
+                ui.text("Cancellation requested");
+            } else if ui.button("Cancel check").outline().clicked() {
+                self.cancelled = self.cancel(Action::Doctor {
+                    op: doctor::Op::Cancel,
+                });
+            }
+            return None;
+        }
+        if !self.pending
+            && let Some(page) = &self.state.diagnostics
+        {
+            return diagnostics::panel(ui, page);
+        }
         if let Some(page) = &self.state.resources {
             return limits::panel(
                 ui,
@@ -823,8 +942,10 @@ impl Client {
                     action = Some(Action::Refresh)
                 }
             });
-        ui.text("Linux ARM64   /   No direct egress   /   1 CPU   /   512 MiB   /   64 processes")
-            .muted();
+        ui.row().w_fill().items_center().justify_between().children(|ui|{
+            ui.text("Linux ARM64   /   No direct egress   /   1 CPU   /   512 MiB   /   64 processes").muted();
+            if !self.pending && ui.button("Diagnostics").outline().clicked(){action=Some(diagnostics::open(if local{self.next.0}else{0}))}
+        });
         if self.pending {
             ui.text("Checking resources…").muted();
         }
@@ -1413,7 +1534,20 @@ fn transfer_reply<E: Engine>(
         }
         Ok(())
     };
+    let trace = Trace::new(req.context, req.request);
+    let id = match op {
+        Files::Import { id, .. } | Files::Browse { id, .. } => Some(id),
+        _ => run.review.as_ref().map(|r| r.id),
+    };
     let page = run.files(op, &mut pulse, Grant::pick);
+    trace.finish(
+        &run.store,
+        Kind::Transfer,
+        id,
+        None,
+        None,
+        page.as_ref().err().copied().map(Reason::Transfer),
+    );
     socket.set_read_timeout(timeout)?;
     response.file = Some(page.unwrap_or_else(|e| Page {
         error: Some(e),
