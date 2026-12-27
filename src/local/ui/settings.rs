@@ -49,7 +49,9 @@ impl Details {
             policy: NetworkProfile::Offline,
             gateway_id: None,
             authentication: "unchecked".into(),
-            destination: if profile.egress == Egress::FetchV1 {
+            destination: if profile.egress == Egress::MessagesV1 {
+                "https://api.anthropic.com/v1/messages".into()
+            } else if profile.egress == Egress::FetchV1 {
                 format!("https://{}:443", profile.origin)
             } else {
                 "https://api.anthropic.com/v1/models".into()
@@ -485,7 +487,7 @@ impl Settings {
             let enabled = draft.egress == Egress::ModelsV1;
             let compatible = draft.ca == Trust::System && draft.attempts == 1;
             ui.row().gap(8).items_center().children(|ui| {
-                ui.text("Guest egress").text_sm();
+                ui.text("Egress").text_sm();
                 if button(ui, "Off", draft.egress == Egress::Offline, false) {
                     draft.egress = Egress::Offline;
                     draft.origin.clear();
@@ -515,6 +517,15 @@ impl Settings {
                 ) {
                     draft.egress = Egress::FetchV1;
                 }
+                if button(
+                    ui,
+                    "Claude API",
+                    draft.egress == Egress::MessagesV1,
+                    !compatible,
+                ) {
+                    draft.egress = Egress::MessagesV1;
+                    draft.origin.clear();
+                }
             });
             if draft.egress == Egress::FetchV1 {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -530,7 +541,9 @@ impl Settings {
                     }
                 });
             } else {
-                let note = if draft.egress == Egress::ModelsV1 {
+                let note = if draft.egress == Egress::MessagesV1 {
+                    "Direct to api.anthropic.com · New sandboxes only · Review each paid message"
+                } else if draft.egress == Egress::ModelsV1 {
                     "New sandboxes only · Manual GET api.anthropic.com:443/v1/models · Status only"
                 } else if compatible {
                     "Guest access off · Saved changes never apply to existing sandboxes"
@@ -586,7 +599,12 @@ impl Settings {
                 ("Test on Mac", Site::Mac),
                 ("Check remote support", Site::Remote),
             ] {
-                if button(ui, name, false, disabled || draft.egress == Egress::FetchV1) {
+                if button(
+                    ui,
+                    name,
+                    false,
+                    disabled || matches!(draft.egress, Egress::FetchV1 | Egress::MessagesV1),
+                ) {
                     action = Some(Action::Network {
                         op: NetOp::Test { revision, site },
                     });

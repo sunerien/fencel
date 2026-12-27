@@ -86,6 +86,9 @@ impl<E: Engine> Runtime<E> {
         revision: u8,
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<Report, Problem> {
+        if !self.book.profile(revision)?.egress.uses_guest_gateway() {
+            return Err(Problem::PolicyDenied);
+        }
         let resource = self.gateway_resource(id, revision)?;
         let mut guest = self
             .engine

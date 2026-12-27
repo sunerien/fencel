@@ -75,7 +75,19 @@ fn describe(value: Option<&[u8]>) -> Status {
 }
 
 pub(super) mod platform;
-type Key = Zeroizing<Vec<u8>>;
+pub(super) type Key = Zeroizing<Vec<u8>>;
+
+pub(super) fn api_key(workspace: Workspace, generation: u64) -> ResultOf<Key> {
+    let slot = SecretRef::new(workspace, Purpose::Api);
+    let key = platform::system()?
+        .read(&slot.account(generation))?
+        .ok_or(Fault::Missing)?;
+    if matches!(describe(Some(&key)), Status::Ready(_)) {
+        Ok(key)
+    } else {
+        Err(Fault::Invalid)
+    }
+}
 type ResultOf<T> = Result<T, Fault>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -265,6 +265,23 @@ impl Engine for Docker {
         Ok(())
     }
     #[cfg(feature = "local-runtime")]
+    fn api_document(&self, r: &Resource) -> Result<Command, Code> {
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            "--user",
+            "10001:10001",
+            r.container.as_deref().ok_or(Code::Denied)?,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/message_file.py"),
+        ]);
+        Ok(cmd)
+    }
+    #[cfg(feature = "local-runtime")]
     fn session_worker(&self, r: &Resource) -> Result<Command, Code> {
         let mut cmd = self.client();
         cmd.args([

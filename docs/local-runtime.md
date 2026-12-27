@@ -12,8 +12,9 @@ A separate [HTTPS GET policy](adr/0004-local-egress.md) allows a single
 reviewed request to one exact registry or user destination per grant.
 The optional settings panel can test a saved route without granting the guest
 network access. [Keychain references](adr/0005-local-credentials.md) support an
-explicit offline delivery check. Desktop access, model
-generation and authenticated provider calls remain disabled.
+explicit offline delivery check. A separate [Claude API profile](adr/0007-claude-messages.md)
+enables individually approved paid messages. Desktop access and authenticated
+Claude Code sessions remain disabled.
 
 ## Launch
 
@@ -83,6 +84,42 @@ use the session service. Imported files never start commands automatically.
   `jq '.entries[-1]' FILE`. Session output is ephemeral. See the
   [execution contract](adr/0006-local-execution.md) for limits and recovery.
 
+## Independent Claude API
+
+1. In **Credentials**, choose Studio or Scratch and **Independent API**.
+   Use the native Keychain prompt to store a dedicated API key. The
+   separate **Review delivery** action checks offline guest delivery.
+   Skip that action for messaging.
+2. Under **Network settings**, select **Direct**, **System CA**, one
+   attempt and **Claude API**. Choose **Save revision**, then **Use for
+   next sandbox**. Create the sandbox in the matching workspace. Existing
+   profiles keep their original permissions.
+3. Open **Claude API** on that sandbox. Enter a model ID available to
+   your account. Click the token and duration buttons to choose limits.
+   Write one message. Optionally enter the name of one small UTF-8 file
+   directly under `/workspace`. Only simple names ending in `.txt`,
+   `.md`, `.rs` or `.py` are accepted. The file limit is 512 bytes.
+4. Choose **Review message**. Check the workspace, destination, key
+   fingerprint, model, limits and complete text including any file.
+   **Send paid request** sends this snapshot once and can incur charges.
+   The token limit does not guarantee a spending limit. No automated
+   retries, previous messages or terminal context are included.
+5. **Stop generation** closes the connection. **Detach** or closing the
+   window leaves the bounded request running. Reopen **Claude API** on
+   the same sandbox to check its session ID, request ID, usage, result
+   and partial text. An unknown outcome can still be billable. Check the
+   account before deliberately reviewing and sending a new request.
+6. **Save to workspace** writes the displayed reply as
+   `/workspace/claude-<session-id>.txt` on running compute. It refuses
+   overwrite. Use **Files & export** for a separate reviewed transfer.
+
+Local history includes response text in private, unencrypted session
+files. Keep the state directory private. Stopping the sandbox cancels
+active generation and keeps this history. Confirming permanent workspace
+deletion also removes the local replies. Copies and provider records
+have their own retention. See [ADR 0007](adr/0007-claude-messages.md)
+for partial results, credential handling and limits.
+
 ## State and recovery
 
 The private controller owns a directory lock and writes
@@ -125,7 +162,7 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 ```
 
 With the explicit environment above and both verified local images available,
-run the lifecycle, execution, transfer, credential and gateway tests against disposable
+run the lifecycle, execution, transfer, credential, API and gateway tests against disposable
 resources. The credential tests need permission to create a temporary
 macOS Keychain. They do not open the user's login Keychain.
 
