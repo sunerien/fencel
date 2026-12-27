@@ -1,5 +1,6 @@
 """Code launch and signing contracts. Never run a provider CLI or reach the network."""
 
+import io
 import json
 import os
 import signal
@@ -50,6 +51,38 @@ class Launch(unittest.TestCase):
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_large_unicode_post_survives_bridge_framing(self):
+        class Server:
+            token = "temporary"
+
+            @staticmethod
+            def active():
+                return True
+
+        for text in ["я" * 380000, "中文🙂" * 100000]:
+            request = {
+                "messages": [{"role": "user", "content": text}],
+                "model": "m",
+                "stream": True,
+            }
+            data = json.dumps(request, ensure_ascii=False).encode()
+            handler = guest.Handler.__new__(guest.Handler)
+            handler.path = "/v1/messages"
+            handler.server = Server()
+            handler.headers = {"Content-Length": str(len(data)), "x-api-key": "temporary"}
+            handler.rfile = io.BytesIO(data)
+            with (
+                patch("sys.stdout") as channel,
+                patch.object(guest.select, "select", side_effect=EOFError),
+            ):
+                with self.assertRaises(EOFError):
+                    handler.do_POST()
+                packet = channel.buffer.write.call_args.args[0]
+                self.assertTrue(packet.endswith(b"\n"))
+            self.assertLessEqual(len(packet), 2 * 1024 * 1024)
+            encoded, _ = signer.parse(packet)
+            self.assertEqual(json.loads(encoded), request)
 
     def test_closed_settings(self):
         with self.assertRaises(ValueError):

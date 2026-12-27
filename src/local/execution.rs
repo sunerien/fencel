@@ -209,6 +209,8 @@ impl Frame {
 pub(super) struct Record {
     pub session: u64,
     pub pty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<(u16, u16)>,
     pub requested: u64,
     pub result: Option<Outcome>,
     pub totals: [u64; 2],
@@ -232,6 +234,8 @@ pub(super) enum Page {
     Session {
         session: u64,
         pty: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<(u16, u16)>,
         frame: Frame,
     },
     Archive {
@@ -298,6 +302,10 @@ impl<E: Engine> Runtime<E> {
             || journal.nonce != r.nonce
             || journal.started != r.started
             || journal.entries.len() > 16
+            || journal
+                .entries
+                .iter()
+                .any(|e| e.size.is_some_and(|(rows, cols)| !dimensions(rows, cols)))
         {
             return Err(Fault::Denied);
         }
@@ -405,6 +413,7 @@ impl<E: Engine> Runtime<E> {
             journal.entries.push(Record {
                 session,
                 pty,
+                size: code.then_some((24, 80)),
                 requested: now(),
                 result: None,
                 totals: [0; 2],
@@ -429,7 +438,12 @@ impl<E: Engine> Runtime<E> {
         let record = &mut journal.entries[i];
         let pty = record.pty;
         frame.validate(op, pty)?;
-        if record.result != Some(frame.result) {
+        let size = match op {
+            Op::Resize { rows, cols, .. } if code => Some((rows, cols)),
+            _ => record.size,
+        };
+        if record.result != Some(frame.result) || record.size != size {
+            record.size = size;
             record.result = Some(frame.result);
             record.totals = [frame.out.total, frame.err.total];
             record.truncated = record.totals.map(|n| n.saturating_sub(RING));
@@ -437,6 +451,7 @@ impl<E: Engine> Runtime<E> {
         }
         Ok(Page::Session {
             session,
+            size,
             pty,
             frame,
         })

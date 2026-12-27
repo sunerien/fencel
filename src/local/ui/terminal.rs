@@ -45,8 +45,9 @@ impl Stream {
             self.dropped += chunk.offset - self.cursor;
             self.parser = vte::Parser::new();
             self.text.0.clear();
-            if self.screen.is_some() {
-                self.screen = Some(vt100::Parser::default());
+            if let Some(screen) = &mut self.screen {
+                let (rows, cols) = screen.screen().size();
+                *screen = vt100::Parser::new(rows, cols, 0);
             }
             self.cursor = chunk.offset;
         }
@@ -161,7 +162,13 @@ impl State {
         };
     }
     pub fn accept(&mut self, page: &Page) {
-        if let Page::Session { session, frame, .. } = page {
+        if let Page::Session {
+            session,
+            frame,
+            size,
+            ..
+        } = page
+        {
             if self.session != Some(*session) {
                 self.out = Stream::default();
                 if self.code {
@@ -169,6 +176,13 @@ impl State {
                 }
                 self.err = Stream::default();
                 self.session = Some(*session);
+            }
+            // Use the acknowledged guest size, including on a fresh attachment.
+            if let (Some(screen), Some((rows, cols))) = (&mut self.out.screen, *size)
+                && let (Ok(rows), Ok(cols)) = (rows.try_into(), cols.try_into())
+                && screen.screen().size() != (rows, cols)
+            {
+                screen.set_size(rows, cols);
             }
             self.out.append(&frame.out);
             self.err.append(&frame.err);
@@ -342,9 +356,6 @@ impl State {
                         .outline()
                         .clicked()
                     {
-                        if let Some(screen) = &mut self.out.screen {
-                            screen.set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
-                        }
                         op = Some(Op::Resize {
                             session,
                             seq,
@@ -523,6 +534,7 @@ impl State {
                 session,
                 pty,
                 frame,
+                ..
             }) => {
                 op = self.session(ui, *session, *pty, frame);
                 if op.is_none()
@@ -656,6 +668,7 @@ mod tests {
         };
         let page = Page::Session {
             session: u64::MAX,
+            size: None,
             pty: false,
             frame: Frame {
                 seq: u64::MAX,
@@ -742,6 +755,7 @@ mod tests {
                     done: true,
                     execution: Some(Ok(Page::Session {
                         session: 8,
+                        size: None,
                         pty: true,
                         frame,
                     })),
@@ -903,6 +917,27 @@ mod code_view {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn code_screen_keeps_dimensions_across_ring_loss() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        for (rows, cols) in [(36u16, 120u16), (48, 160)] {
+            let size = (rows.try_into().unwrap(), cols.try_into().unwrap());
+            let mut stream = Stream {
+                screen: Some(vt100::Parser::new(size.0, size.1, 0)),
+                ..Default::default()
+            };
+            let bytes = format!("\x1b[{rows};{}HAllow?", cols - 5);
+            stream.append(&Chunk {
+                offset: 4096,
+                total: 20480,
+                data: STANDARD.encode(bytes),
+            });
+            let screen = stream.screen.as_ref().unwrap().screen();
+            assert_eq!(screen.size(), size);
+            assert!(screen.contents().contains("Allow?"));
+        }
     }
 
     #[test]

@@ -88,7 +88,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.server.active():
             return
         request = dict(body=body, beta=self.headers.get("anthropic-beta", ""))
-        print(json.dumps(request, separators=(",", ":")), flush=True)
+        # Keep UTF-8 intact. Escaping each code point can exceed the host frame.
+        packet = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if len(packet) > 2 * 1024 * 1024:
+            self.send_error(413)
+            return
+        sys.stdout.buffer.write(packet)
+        sys.stdout.buffer.flush()
         while not select.select([sys.stdin], [], [], 0.25)[0]:
             if not self.server.active():
                 raise SystemExit

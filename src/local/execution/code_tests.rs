@@ -220,7 +220,11 @@ assert b"synthetic-code-secret" not in (procs[0]/"environ").read_bytes()
             thread::sleep(Duration::from_millis(100));
         }
         assert!(waiter.is_finished());
-        let Page::Session { frame, .. } = run
+        let Page::Session {
+            frame,
+            size: Some((36, 120)),
+            ..
+        } = run
             .execute(
                 id,
                 Op::Read {
