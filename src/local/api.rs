@@ -225,7 +225,7 @@ impl Drop for Service {
     }
 }
 
-fn python() -> Command {
+pub(super) fn python() -> Command {
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -235,7 +235,7 @@ fn python() -> Command {
 }
 
 // Only the fixed official provider is available in the shipped worker.
-const ADAPTER: &str = concat!(
+pub(super) const ADAPTER: &str = concat!(
     "__name__='messages'\n",
     include_str!("../../runtime/preflight.py"),
     "\n",

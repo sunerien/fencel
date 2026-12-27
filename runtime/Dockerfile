@@ -12,5 +12,8 @@ ENTRYPOINT ["/sbin/tini", "-g", "--"]
 CMD ["/bin/sh"]
 
 FROM dev AS assistant
+USER root
+RUN --mount=type=bind,source=bash.apk,target=/bash.apk apk --repositories-file /dev/null add --no-cache --no-network /bash.apk
+USER 10001:10001
 COPY --chmod=0755 claude /usr/local/bin/claude
 COPY LICENSE.md /usr/local/share/doc/claude/LICENSE.md

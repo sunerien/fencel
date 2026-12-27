@@ -14,7 +14,7 @@ Do not enable emulation to bypass the check.
 | ID | Contents | Scope |
 | --- | --- | --- |
 | dev | Git 2.56.1, Python 3.14.11, ripgrep 16.0.0, Tini 0.19.0 | Offline shell and scripts |
-| assistant | dev plus Claude Code 2.1.358 for Linux ARM64 musl | Optional local version check, no login or provider calls |
+| assistant | dev plus Bash 5.3.9 and Claude Code 2.1.358 for Linux ARM64 musl | [Interactive Code](../docs/local-runtime.md#interactive-claude-code) with explicit approval. Build checks stay offline |
 
 Prebuilding moves tool installation and verification out of task startup.
 This costs storage and requires explicit rebuilds for security fixes.
@@ -43,7 +43,7 @@ python3 -I -B runtime/image.py assistant target/runtime-assistant
 
 The host fetches pinned inputs and Trivy's vulnerability database. A
 pre-populated directory passed as `--cache DIR` can supply `apks/<filename>`
-and optionally `claude.tgz` with the same checksum verification. Keep the
+and, for assistant, `claude.tgz` and `bash.apk` with the same checksum verification. Keep the
 base image and scanner database available separately. Alpine mirrors may
 retire packages. Restore the original verified inputs or review a new
 version when this happens. Never silently substitute a newer package.
@@ -51,7 +51,9 @@ version when this happens. Never silently substitute a newer package.
 - The [lock](packages.sha256) lists exact APK files from Alpine main and
   community. Verify replacements against signed indexes on ARM64, refresh
   the dependency closure and review changes to licenses and hashes.
-  APK checks signatures during offline installation. The optional npm
+  The [catalog](templates.json) separately pins the assistant-only Alpine
+  Bash package. Review its GPL terms before any distribution. The development
+  stage remains unchanged. APK checks signatures during offline installation. The optional npm
   archive is hashed before extracting just its executable and license.
 - BuildKit receives a temporary allowlisted context. No project checkout,
   home directory, keys or secret build arguments are needed. Installation

@@ -13,8 +13,8 @@ reviewed request to one exact registry or user destination per grant.
 The optional settings panel can test a saved route without granting the guest
 network access. [Keychain references](adr/0005-local-credentials.md) support an
 explicit offline delivery check. A separate [Claude API profile](adr/0007-claude-messages.md)
-enables individually approved paid messages. Desktop access and authenticated
-Claude Code sessions remain disabled.
+enables individually approved paid messages. A distinct [Claude Code profile](adr/0008-claude-code.md)
+supports the interactive CLI. Desktop access remains disabled.
 
 ## Launch
 
@@ -83,6 +83,43 @@ use the session service. Imported files never start commands automatically.
   `~/.fencel-local/sessions-<sandbox-id>.json`. Read the latest entry with
   `jq '.entries[-1]' FILE`. Session output is ephemeral. See the
   [execution contract](adr/0006-local-execution.md) for limits and recovery.
+
+## Interactive Claude Code
+
+1. Build the [assistant image](../runtime/README.md) with Bash. Older
+   assistant workspaces can still be inspected and exported. Create a
+   new sandbox to start Code.
+2. Under **Credentials**, choose Studio or Scratch and **Claude Code key**.
+   Store a dedicated, quota-limited API key using the native Keychain
+   dialog. Skip **Review delivery**, which tests a separate offline path.
+   Subscription, browser login, OAuth callbacks and SSH are unsupported.
+3. In **Network settings**, choose **Direct**, **System CA**, one attempt
+   and **Claude Code**. Save the revision and choose **Use for next sandbox**.
+   Select the matching workspace and **Assistant**. Create the sandbox,
+   then [import a reviewed copy](workspace-transfers.md) of a trusted project.
+4. Open **Claude Code** on its row. Leave settings empty or enter only
+   `{"language":"English"}` or `{"language":"Chinese"}`. Choose **Review
+   Claude Code**. Verify the key fingerprint and project before **Approve
+   paid session**. This grants the sandbox up to eight paid requests over
+   ten minutes, within the sandbox lifetime. The cost depends on model and
+   usage. Workspace processes can spend the same grant.
+5. Use the arrow buttons and **Enter** to select a theme, approve the
+   disposable local key and read the security notice. Trust the workspace
+   only after review. Never enter a real secret or follow login links in
+   the terminal. Use **Send** to stage text in the CLI, then **Enter** to
+   submit. Check each proposed edit and command before approving it.
+6. **Detach** or close the window to leave the session running. Reopen
+   **Claude Code** and select the existing entry. If the screen is incomplete,
+   resize or press **Ctrl-L** for a redraw before responding. No input is
+   replayed. Use `/exit`, **Cancel process** or **Stop** to end access.
+   Preview the files before export. A new session needs fresh compute.
+
+If review fails, check the workspace key, Keychain access and the image ID.
+After a 401, replace an invalid or expired key. For 403, verify model and
+account access. For network denial, check direct Mac DNS and TLS. Stop the
+sandbox and check prior charges before starting over. Revoke a compromised
+key at the provider and remove its local reference. See [ADR 0008](adr/0008-claude-code.md)
+for retention and the limits of offline verification.
 
 ## Independent Claude API
 
@@ -162,7 +199,7 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 ```
 
 With the explicit environment above and both verified local images available,
-run the lifecycle, execution, transfer, credential, API and gateway tests against disposable
+run the lifecycle, execution, transfer, credential, Code, API and gateway tests against disposable
 resources. The credential tests need permission to create a temporary
 macOS Keychain. They do not open the user's login Keychain.
 

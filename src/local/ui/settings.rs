@@ -49,7 +49,7 @@ impl Details {
             policy: NetworkProfile::Offline,
             gateway_id: None,
             authentication: "unchecked".into(),
-            destination: if profile.egress == Egress::MessagesV1 {
+            destination: if matches!(profile.egress, Egress::MessagesV1 | Egress::CodeV1) {
                 "https://api.anthropic.com/v1/messages".into()
             } else if profile.egress == Egress::FetchV1 {
                 format!("https://{}:443", profile.origin)
@@ -526,6 +526,15 @@ impl Settings {
                     draft.egress = Egress::MessagesV1;
                     draft.origin.clear();
                 }
+                if button(
+                    ui,
+                    "Claude Code",
+                    draft.egress == Egress::CodeV1,
+                    !compatible,
+                ) {
+                    draft.egress = Egress::CodeV1;
+                    draft.origin.clear();
+                }
             });
             if draft.egress == Egress::FetchV1 {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -541,7 +550,9 @@ impl Settings {
                     }
                 });
             } else {
-                let note = if draft.egress == Egress::MessagesV1 {
+                let note = if draft.egress == Egress::CodeV1 {
+                    "Assistant only · One approved Claude Code session · Up to 8 paid requests"
+                } else if draft.egress == Egress::MessagesV1 {
                     "Direct to api.anthropic.com · New sandboxes only · Review each paid message"
                 } else if draft.egress == Egress::ModelsV1 {
                     "New sandboxes only · Manual GET api.anthropic.com:443/v1/models · Status only"
@@ -603,7 +614,11 @@ impl Settings {
                     ui,
                     name,
                     false,
-                    disabled || matches!(draft.egress, Egress::FetchV1 | Egress::MessagesV1),
+                    disabled
+                        || matches!(
+                            draft.egress,
+                            Egress::FetchV1 | Egress::MessagesV1 | Egress::CodeV1
+                        ),
                 ) {
                     action = Some(Action::Network {
                         op: NetOp::Test { revision, site },

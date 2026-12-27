@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(test)]
-pub(super) use terminal::exercise_terminal;
+pub(super) use terminal::{exercise_terminal, launch_code_view};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +155,15 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    if !matches!(
+        req.action,
+        Action::Execution {
+            op: execution::Op::StartCode { .. },
+            ..
+        }
+    ) {
+        run.code.clear();
+    }
     if let Action::Api { id, op } = req.action {
         run.confirmation = None;
         run.review = None;
@@ -631,7 +640,7 @@ impl Client {
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
                 ui.heading("New sandbox");
-                ui.text("Runs a local readiness task for up to 15 minutes. No desktop or login.")
+                ui.text("Local container · 15 minutes · No desktop or browser login.")
                     .muted();
                 if !self.pending {
                     ui.row().gap(8).children(|ui| {
@@ -651,7 +660,7 @@ impl Client {
                     ui.row().gap(8).children(|ui| {
                         for (t, label) in [
                             (Template::Dev, "Development"),
-                            (Template::Assistant, "Claude Code"),
+                            (Template::Assistant, "Assistant"),
                         ] {
                             let b = ui.button(label).small();
                             if (if self.template == t {
@@ -674,7 +683,11 @@ impl Client {
                     };
                     ui.text(format!("Next check · {route} (r{})", self.next.0))
                         .text_sm();
-                    if self.next.2 == network::Egress::MessagesV1 {
+                    if self.next.2 == network::Egress::CodeV1 {
+                        ui.text("Claude Code · Assistant only · Paid session")
+                            .text_sm()
+                            .font_medium();
+                    } else if self.next.2 == network::Egress::MessagesV1 {
                         ui.text("Claude API · Paid approval per message")
                             .text_sm()
                             .font_medium();
@@ -694,6 +707,10 @@ impl Client {
                         .any(|r| r.name == self.name && r.phase != Phase::Retained)
                     {
                         ui.text("This slot is occupied.").muted();
+                    } else if self.next.2 == network::Egress::CodeV1
+                        && self.template != Template::Assistant
+                    {
+                        ui.text("Select the assistant template.").muted();
                     } else if ui.button("Create sandbox").primary().clicked() {
                         match random() {
                             Ok(id) => {
@@ -751,7 +768,15 @@ impl Client {
                         {
                             action = Some(NetOp::load(row.profile));
                         }
-                        if !self.pending && ui.button("Terminal").small().outline().clicked() {
+                        let code = row.gateway == network::Egress::CodeV1;
+                        if !self.pending
+                            && ui
+                                .button(if code { "Claude Code" } else { "Terminal" })
+                                .small()
+                                .outline()
+                                .clicked()
+                        {
+                            self.terminal.code = code;
                             action = Some(Action::Execution {
                                 id,
                                 op: execution::Op::List,

@@ -39,6 +39,14 @@ interactive PTY. **Detach** leaves the process running. **Cancel process**
 terminates its tree. See [commands and recovery](docs/local-runtime.md#commands-and-terminals)
 before running code. Use trusted projects and keep secrets out of the terminal.
 
+## Start Claude Code
+
+In the local build, choose the **Claude Code** network profile and the
+**Assistant** template. Review a trusted project copy and your workspace's
+Code key before approving a paid session. The [interactive terminal](docs/local-runtime.md#interactive-claude-code)
+runs the pinned Linux CLI with native trust and tool prompts. Only API key
+mode is available. Subscription and OAuth login are unsupported.
+
 ## Send an independent Claude message
 
 The local build supports an opt-in [Claude API session](docs/local-runtime.md#independent-claude-api).
@@ -81,8 +89,8 @@ recovery and verification.
 
 ## Development
 
-The unsigned build does not support untrusted workloads, authenticated
-Claude Code sessions, remote hosts or an interactive guest desktop yet. Check the
+The unsigned build does not support untrusted workloads, remote hosts or
+an interactive guest desktop yet. Check the
 [architecture](docs/adr/0001-local-sandbox.md) and [threat model](docs/security-v1.md)
 before changing those boundaries.
 

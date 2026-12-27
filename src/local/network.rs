@@ -64,6 +64,8 @@ pub(super) enum Egress {
     FetchV1,
     #[serde(rename = "msg-v1")]
     MessagesV1,
+    #[serde(rename = "cc-v1")]
+    CodeV1,
 }
 
 impl Egress {

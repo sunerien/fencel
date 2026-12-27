@@ -110,6 +110,8 @@ def prepare(context, assistant, cache):
         items.append((CATALOG["packages"] + source, apks / Path(source).name, checksum))
     cli = CATALOG["claude"]
     if assistant:
+        shell = CATALOG["bash"]
+        items.append((CATALOG["packages"] + shell["source"], context / "bash.apk", shell["sha256"]))
         items.append((cli["source"], context / "claude.tgz", cli["sha256"]))
     print("Download locked inputs", flush=True)
     if cache:
@@ -133,7 +135,7 @@ def prepare(context, assistant, cache):
     if dockerfile.splitlines()[0] != "FROM " + CATALOG["base"] + " AS dev":
         raise ValueError("base digest drift")
     (context / "Dockerfile").write_text(dockerfile)
-    (context / ".dockerignore").write_text("*\n!apks/\n!claude\n!LICENSE.md\n")
+    (context / ".dockerignore").write_text("*\n!apks/\n!bash.apk\n!claude\n!LICENSE.md\n")
 
 
 DOCKER = ["docker"]
@@ -235,6 +237,9 @@ def smoke(identity, owner, assistant):
         if f"{tool} {result.split()[-1]}" not in CATALOG["tools"].split(" · "):
             raise ValueError(f"{tool} version mismatch")
     if assistant:
+        versions.append(run("/bin/bash", "--noprofile", "--norc", "-c", 'echo "$BASH_VERSION"'))
+        if not versions[-1].startswith("5.3.9("):
+            raise ValueError("Bash version mismatch")
         versions.append(run("claude", "--version"))
         if CATALOG["claude"]["version"] != versions[-1].split()[0]:
             raise ValueError("Claude Code version mismatch")
@@ -379,6 +384,7 @@ def main():
     }
     if assistant:
         report["binarySha256"] = binary_hash
+        report["bashSha256"] = CATALOG["bash"]["sha256"]
     (args.output / "build.json").write_text(json.dumps(report, indent=2) + "\n")
     audit(args.output, report)
     print(identity, versions)
