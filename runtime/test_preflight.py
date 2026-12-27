@@ -419,7 +419,12 @@ class Preflight(unittest.TestCase):
         ]:
             self.listen(status)
             self.config["attempts"] = 2
+            self.config["timed"] = True
             report = probe.run(self.config)
+            self.assertEqual(set(report["durations"]), {"Dns", "Tcp", "Connect"})
+            self.assertTrue(
+                all(isinstance(ms, int) and ms >= 0 for ms in report["durations"].values())
+            )
             self.assertEqual(report["code"], code)
             self.assertEqual(report["attempt"], 1)
             self.assertEqual(report["failed"], "Connect")

@@ -16,6 +16,7 @@ pub(in crate::local) const GUEST: &str = include_str!("../../../runtime/gateway_
 pub(in crate::local) fn verify_gateway(cmd: &mut Command) -> Result<(), Problem> {
     exchange(cmd, &mut || false, |_| {
         Ok(Report {
+            durations: Default::default(),
             code: Finding::Offline,
             passed: vec![],
             status: None,
@@ -255,6 +256,7 @@ mod tests {
         let mut cmd = guest(GUEST);
         let report = exchange(&mut cmd, &mut || false, |_| {
             Ok(Report {
+                durations: Default::default(),
                 code: Finding::Reachable,
                 passed: vec![],
                 status: Some(401),
@@ -316,6 +318,7 @@ assert sys.stdin.buffer.read() == b"200\n" + (1048576).to_bytes(4,"big") + bytes
             assert_eq!(request, "abc");
             Ok((
                 Report {
+                    durations: Default::default(),
                     code: Finding::Reachable,
                     attempt: 1,
                     passed: vec![],
@@ -347,6 +350,7 @@ pub(in crate::local) fn fixture_delivery(cmd: &mut Command) -> Result<Report, Pr
         assert_eq!(request, "GET https://one.example.test:443/package");
         Ok((
             Report {
+                durations: Default::default(),
                 code: Finding::Reachable,
                 passed: vec![Stage::Tls, Stage::Endpoint],
                 status: Some(200),

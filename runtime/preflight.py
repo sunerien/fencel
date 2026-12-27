@@ -108,7 +108,7 @@ def fetch(tls, host, path, report, body):
     return "Reachable"
 
 
-def attempt(config, context, deadline, report, path, body):
+def attempt(config, context, deadline, report, path, body, marks):
     proxy = config["proxy"]
     host = config.get("origin", MODEL)
     target = proxy or (host, 443)
@@ -117,6 +117,7 @@ def attempt(config, context, deadline, report, path, body):
     def begin(stage, seconds, conn=None):
         report["failed"] = stage
         now = time.monotonic()
+        marks.append((stage, now))
         stage_deadline = min(deadline, now + seconds)
         remaining = stage_deadline - now
         if remaining <= 0:
@@ -225,8 +226,9 @@ def run(config, body=None):
     try:
         for number in range(1, config["attempts"] + 1):
             report = {"passed": [], "attempt": number}
+            marks = []
             try:
-                code = attempt(config, context, deadline, report, path, body)
+                code = attempt(config, context, deadline, report, path, body, marks)
             except (TimeoutError, socket.timeout):
                 code = "Timeout"
             except socket.gaierror:
@@ -239,6 +241,12 @@ def run(config, body=None):
                 code = "ProtocolFailure"
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
+            if config.get("timed"):
+                marks.append((None, time.monotonic()))
+                report["durations"] = {
+                    stage: int((marks[i + 1][1] - start) * 1000)
+                    for i, (stage, start) in enumerate(marks[:-1])
+                }
             report["code"] = code
             if code not in ("Timeout", "DnsFailure", "TcpFailure") or time.monotonic() >= deadline:
                 break

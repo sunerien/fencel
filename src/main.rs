@@ -24,6 +24,8 @@ fn launch() -> std::io::Result<std::process::ExitStatus> {
 fn main() -> ExitCode {
     let connection = match std::env::args_os().nth(1) {
         #[cfg(feature = "local-runtime")]
+        Some(arg) if arg == "--doctor" => return local::doctor::stdout(),
+        #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--local" => return local::ui::launch(),
         #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--local-view" => return local::ui::view(),

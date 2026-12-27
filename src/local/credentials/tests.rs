@@ -69,7 +69,10 @@ fn disposable_keychain_scopes_rotates_and_revokes() {
     let first = b"synthetic-material-number-one";
     let second = b"synthetic-material-number-two";
     assert!(vault.read(&account).unwrap().is_none());
+    assert!(!vault.reference(&account).unwrap());
     vault.put(&account, first, false).unwrap();
+    assert!(vault.reference(&account).unwrap());
+    assert!(!vault.reference(&slot().account(12)).unwrap());
     assert!(vault.put(&account, second, false).is_err());
     assert!(vault.read(&slot().account(12)).unwrap().is_none());
     assert!(vault.read(&account).unwrap().unwrap().as_slice() == first);

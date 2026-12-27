@@ -121,3 +121,32 @@ pub(in crate::local) fn prompt(slot: SecretRef, change: Change) -> ResultOf<Opti
         }
     })
 }
+
+impl Keychain {
+    pub(super) fn reference(&self, account: &str) -> ResultOf<bool> {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        match ItemSearchOptions::new()
+            .keychains(std::slice::from_ref(&self.0))
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(account)
+            .load_refs(true)
+            .search()
+        {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(e) if e.code() == ITEM_NOT_FOUND => Ok(false),
+            Err(_) => Err(Fault::Locked),
+        }
+    }
+}
+pub(in crate::local) fn reference(
+    generation: u64,
+    workspace: Workspace,
+    purpose: Purpose,
+) -> ResultOf<bool> {
+    if cfg!(test) {
+        return Err(Fault::Locked);
+    }
+    let keychain = Keychain(SecKeychain::default().map_err(|_| Fault::Locked)?);
+    keychain.reference(&SecretRef::new(workspace, purpose).account(generation))
+}

@@ -1762,3 +1762,94 @@ fn failed_creation_without_a_volume_can_be_retired_without_deleting_anything() {
     assert!(!run.engine.volume);
     assert!(!run.book.get(id).unwrap().active());
 }
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn doctor_traces_typed_results_without_touching_session_input() {
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(&path, Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    client.grant = 123;
+    let mut last = 0;
+    for action in [
+        Action::Refresh,
+        Action::Create {
+            id: 23,
+            name: Workspace::Studio,
+            profile: 0,
+            template: Template::Dev,
+        },
+        Action::Execution {
+            id: 23,
+            op: execution::Op::Read {
+                session: 44,
+                out: 0,
+                err: 0,
+            },
+        },
+    ] {
+        client.send(action).unwrap();
+        ui::serve(&server, &mut run, 123, &mut last).unwrap();
+        client.receive().unwrap();
+    }
+    let bytes = std::fs::read(path.join("events-v1.json")).expect("diagnostic event history");
+    let events: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(events[0]["event"], "create");
+    assert_eq!(events[0]["outcome"], "pass");
+    assert_eq!(events[1]["sandbox_id"], 23);
+    assert_eq!(events[1]["session_id"], 44);
+    assert_eq!(events[1]["outcome"], "fail");
+    assert!(events[1]["duration"].is_number());
+    std::fs::write(path.join("events-v1.json"), b"SYNTHETIC-CANARY").unwrap();
+    client.send(Action::Stop { id: 23 }).unwrap();
+    ui::serve(&server, &mut run, 123, &mut last).unwrap();
+    client.receive().unwrap();
+    assert_eq!(run.book.get(23).unwrap().phase, Phase::Stopped);
+}
+#[cfg(feature = "local-runtime")]
+#[test]
+fn doctor_available_on_first_run() {
+    use std::os::unix::net::UnixDatagram;
+    let (_server, view) = UnixDatagram::pair().unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(crate::tests::visible(&ctx, "Diagnostics"));
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn doctor_gui_reviews_a_fixed_report_before_local_export() {
+    use crate::tests::{click, visible};
+    use std::os::unix::net::UnixDatagram;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state");
+    let mut run = Runtime::open(&path, Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    client.grant = 123;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    client.send(Action::Refresh).unwrap();
+    for label in ["Diagnostics", "Preview report", "Save locally"] {
+        ui::serve(&server, &mut run, 123, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, label), "{label} not reachable");
+        assert!(!path.join("diagnostics-v1.json").exists());
+        click(&mut ctx, &mut target, &mut client, label);
+    }
+    ui::serve(&server, &mut run, 123, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(path.join("diagnostics-v1.json").exists());
+    assert!(visible(&ctx, "Report saved"));
+    assert!(!path.join("events-v1.json").exists());
+    assert_eq!(run.book.seq, 0);
+}

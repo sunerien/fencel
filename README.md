@@ -29,6 +29,10 @@ The controller writes private state under `~/.fencel-local` and keeps project
 copies in Docker volumes. **Stop** preserves files. Review the
 [export preview](docs/workspace-transfers.md) before copying anything back.
 
+Open [Diagnostics](docs/adr/0011-diagnostics.md) to check Docker, inspect
+recent session outcomes and preview a private JSON report. The default
+check sends no provider request.
+
 The guest starts with direct networking disabled. [Mac route tests](docs/adr/0002-local-network-profiles.md)
 and [approved gateway requests](docs/adr/0004-local-egress.md) can contact
 external services. The credential check below makes no network request.

@@ -4,6 +4,8 @@ mod api;
 #[cfg(feature = "local-runtime")]
 mod credentials;
 #[cfg(feature = "local-runtime")]
+pub(crate) mod doctor;
+#[cfg(feature = "local-runtime")]
 mod execution;
 #[cfg(feature = "local-runtime")]
 mod remote;
@@ -55,6 +57,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Doctor {
+        op: doctor::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Resources {
         op: resources::Op,
@@ -257,6 +263,10 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn diagnostic_engine(&self) -> Option<&Docker> {
+        None
+    }
+    #[cfg(feature = "local-runtime")]
     fn measure(&self, _: &Resource) -> Result<resources::Sample, Code> {
         Err(Code::Unavailable)
     }
@@ -349,6 +359,8 @@ struct Runtime<E> {
     api_service: api::Service,
     #[cfg(feature = "local-runtime")]
     code: execution::Service,
+    #[cfg(feature = "local-runtime")]
+    doctor: doctor::Service,
     stalled: bool,
 }
 
@@ -401,6 +413,8 @@ impl<E: Engine> Runtime<E> {
             api_service: api::Service::default(),
             #[cfg(feature = "local-runtime")]
             code: execution::Service::default(),
+            #[cfg(feature = "local-runtime")]
+            doctor: doctor::Service::default(),
             stalled: false,
         })
     }
@@ -471,7 +485,8 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Resources { .. }
+            Action::Doctor { .. }
+            | Action::Resources { .. }
             | Action::Host { .. }
             | Action::Api { .. }
             | Action::Execution { .. }

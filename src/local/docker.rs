@@ -76,6 +76,18 @@ fn docker_failure(stderr: &[u8]) -> Code {
     }
 }
 
+#[cfg(feature = "local-runtime")]
+pub(super) fn doctor_failure(stderr: &[u8]) -> Code {
+    let s = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if s.contains("permission denied") || s.contains("operation not permitted") {
+        Code::Denied
+    } else if s.contains("no such image") {
+        Code::InvalidInput
+    } else {
+        docker_failure(stderr)
+    }
+}
+
 fn clean_environment(env: &Value) -> bool {
     // Only the fixed template's environment is expected. Never print the values.
     env.as_array().is_some_and(|entries| {
@@ -112,20 +124,23 @@ impl Docker {
         Self::connect(&var("FENCEL_DOCKER_BIN")?, &var("FENCEL_DOCKER_SOCKET")?)
     }
     pub(super) fn connect(binary: &str, socket: &str) -> Result<Self, Code> {
+        let mut d = Self::configured(binary, socket)?;
+        d.engine = d.identity()?;
+        Ok(d)
+    }
+    pub(super) fn configured(binary: &str, socket: &str) -> Result<Self, Code> {
         if !Path::new(binary).is_absolute()
             || !Path::new(socket).is_absolute()
             || !fs::symlink_metadata(socket).is_ok_and(|m| m.file_type().is_socket())
         {
             return Err(Code::InvalidConfig);
         }
-        let mut d = Self {
+        Ok(Self {
             binary: binary.into(),
             socket: format!("unix://{socket}"),
             engine: String::new(),
             target: None,
-        };
-        d.engine = d.identity()?;
-        Ok(d)
+        })
     }
     fn identity(&self) -> Result<String, Code> {
         let info = self.command(&["info", "--format", "{{.ID}}/{{.OSType}}/{{.Architecture}}"])?;
@@ -149,6 +164,17 @@ impl Docker {
         cmd
     }
     pub(super) fn command(&self, args: &[&str]) -> Result<String, Code> {
+        self.controlled(args, &mut || false, docker_failure)
+    }
+    fn controlled(
+        &self,
+        args: &[&str],
+        cancel: &mut dyn FnMut() -> bool,
+        classify: fn(&[u8]) -> Code,
+    ) -> Result<String, Code> {
+        if cancel() {
+            return Err(Code::Unavailable);
+        }
         let mut child = self
             .client()
             .args(args)
@@ -161,7 +187,7 @@ impl Docker {
         let failure = thread::spawn(move || {
             let mut bytes = vec![];
             let _ = err.take(8192).read_to_end(&mut bytes);
-            docker_failure(&bytes)
+            classify(&bytes)
         });
         let out = child.stdout.take().ok_or(Code::Unavailable)?;
         let reader = thread::spawn(move || {
@@ -174,7 +200,9 @@ impl Docker {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
                 Ok(Some(_)) => return Err(failure.join().unwrap_or(Code::Unavailable)),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) if Instant::now() < deadline && !cancel() => {
+                    thread::sleep(Duration::from_millis(20))
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -230,7 +258,11 @@ impl Docker {
             }
             Err(err) => return Err(err),
         };
-        let data: Value = serde_json::from_str(&raw).map_err(|_| Code::InvalidState)?;
+        self.validate_inspect(r, &raw).map(Some)
+    }
+    fn validate_inspect(&self, r: &Resource, raw: &str) -> Result<Value, Code> {
+        let name = r.key();
+        let data: Value = serde_json::from_str(raw).map_err(|_| Code::InvalidState)?;
         let id = data["Id"].as_str().ok_or(Code::Denied)?;
         if data["Name"] != format!("/{name}")
             || data["Config"]["Labels"]["dev.fencel.owner"] != self.label(r)
@@ -241,7 +273,7 @@ impl Docker {
         {
             return Err(Code::Denied);
         }
-        Ok(Some(data))
+        Ok(data)
     }
     fn verified(&self, r: &Resource) -> Result<Value, Code> {
         self.context()?;
@@ -285,7 +317,99 @@ impl Docker {
     }
 }
 
+#[cfg(feature = "local-runtime")]
+impl Docker {
+    pub(super) fn diagnose(
+        &self,
+        checks: &mut doctor::Checks,
+        workspace: Option<&Resource>,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Code> {
+        use doctor::{Finding, Location, Status};
+        let remote = self.target.is_some();
+        let at = if remote {
+            Location::Ssh
+        } else {
+            Location::Engine
+        };
+        let mut call = |args: &[&str]| self.controlled(args, cancel, doctor_failure);
+        let start = Instant::now();
+        let raw = call(&[
+            "info",
+            "--format",
+            "{{.ID}}/{{.ServerVersion}}/{{.OSType}}/{{.Architecture}}/{{.CgroupVersion}}",
+        ])?;
+        let (id, info) = raw.split_once('/').ok_or(Code::Incompatible)?;
+        if id.is_empty() || (!self.engine.is_empty() && id != self.engine) {
+            return Err(Code::Denied);
+        }
+        checks.engine_info(info, remote, start)?;
+        for template in [Template::Dev, Template::Assistant] {
+            if remote && template == Template::Assistant {
+                continue;
+            }
+            let start = Instant::now();
+            let image = template.config();
+            let result = call(&["image", "inspect", "--format", "{{.Id}}", image]);
+            let status = match result {
+                Ok(ref got) if got == image => Status::Pass,
+                Ok(_) | Err(Code::InvalidInput) => Status::Warn,
+                Err(e) => return Err(e),
+            };
+            checks.add(at, Finding::Image(template), status, start);
+        }
+        let Some(r) = workspace else {
+            checks.add(
+                Location::Guest,
+                Finding::Workspace,
+                Status::Skipped,
+                Instant::now(),
+            );
+            return Ok(());
+        };
+        let start = Instant::now();
+        let cid = r.container.as_deref().ok_or(Code::Conflict)?;
+        let raw = call(&["container", "inspect", "--format", "{{json .}}", cid])?;
+        let data = self.validate_inspect(r, &raw)?;
+        self.policy(r, &data)?;
+        if data["State"]["Running"] != true
+            || data["State"]["StartedAt"].as_str() != r.started.as_deref()
+        {
+            return Err(Code::Conflict);
+        }
+        let raw = call(&[
+            "exec",
+            cid,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            "import os; s=os.statvfs('/workspace'); print(int(os.access('/workspace',os.W_OK) and not s.f_flag & os.ST_RDONLY),s.f_bavail*s.f_frsize)",
+        ])?;
+        let (write, free) = raw.split_once(' ').ok_or(Code::InvalidState)?;
+        checks.add(
+            Location::Guest,
+            Finding::Workspace,
+            if write == "1" {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
+            start,
+        );
+        checks.disk(
+            Location::Guest,
+            free.parse().map_err(|_| Code::InvalidState)?,
+            start,
+        );
+        Ok(())
+    }
+}
 impl Engine for Docker {
+    #[cfg(feature = "local-runtime")]
+    fn diagnostic_engine(&self) -> Option<&Docker> {
+        Some(self)
+    }
     #[cfg(feature = "local-runtime")]
     fn measure(&self, r: &Resource) -> Result<resources::Sample, Code> {
         let data = self.verified(r)?;

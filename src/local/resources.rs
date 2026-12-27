@@ -253,6 +253,33 @@ fn live_resources() {
             .unwrap();
         assert_eq!(ready, *b"1");
         assert_eq!(sample(&run).streams, 1);
+        let op = doctor::Op::Check {
+            revision: 0,
+            deep: false,
+        };
+        let checks = run.diagnostics(0, false, op, &mut || false).unwrap().checks;
+        assert!(
+            checks
+                .0
+                .iter()
+                .any(|r| r.code == doctor::Finding::Workspace && r.status == doctor::Status::Pass)
+        );
+        assert!(
+            checks
+                .0
+                .iter()
+                .any(|r| r.code == doctor::Finding::FreeSpace
+                    && r.location == doctor::Location::Guest)
+        );
+        let stopped = run.diagnostics(0, false, op, &mut || true).unwrap();
+        assert!(
+            stopped
+                .checks
+                .0
+                .iter()
+                .any(|r| r.code == doctor::Finding::Cancelled)
+        );
+        assert_eq!(sample(&run).streams, 1);
         drop(worker.stdin.take());
         assert!(worker.wait().unwrap().success());
         let spec = execution::Spec {
