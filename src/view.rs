@@ -85,6 +85,11 @@ impl Dashboard {
 fn failure(code: Code) -> (&'static str, &'static str) {
     match code {
         #[cfg(feature = "local-runtime")]
+        Code::IsolationUnavailable => (
+            "Sandbox isolation check failed",
+            "Verify the local Docker engine and the pinned development image.",
+        ),
+        #[cfg(feature = "local-runtime")]
         Code::GatewayUnavailable => (
             "Gateway unavailable",
             "Refresh the workspace and verify the local Docker engine.",

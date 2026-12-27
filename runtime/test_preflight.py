@@ -36,7 +36,7 @@ class Preflight(unittest.TestCase):
         config = Path(temp.name) / "openssl.cnf"
         config.write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n"
-            "[ext]\nsubjectAltName=DNS:api.anthropic.com\nbasicConstraints=critical,CA:TRUE\n"
+            "[ext]\nsubjectAltName=DNS:api.anthropic.com,DNS:packages.example.test\nbasicConstraints=critical,CA:TRUE\n"
         )
         subprocess.run(
             [
@@ -69,7 +69,7 @@ class Preflight(unittest.TestCase):
         self.requests = []
         self.config = dict(proxy=None, ca=self.ca, connect=1, read=1, total=3, attempts=1)
 
-    def listen(self, status=None, bad_cert=False, redirect=False):
+    def listen(self, status=None, bad_cert=False, redirect=False, response=None):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -93,7 +93,9 @@ class Preflight(unittest.TestCase):
                 try:
                     with self.server.wrap_socket(conn, server_side=True) as tls:
                         self.requests.append(headers(tls))
-                        if redirect:
+                        if response is not None:
+                            tls.sendall(response)
+                        elif redirect:
                             tls.sendall(
                                 b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/private\r\n\r\n"
                             )
@@ -123,10 +125,129 @@ class Preflight(unittest.TestCase):
         self.addCleanup(finish)
         return port
 
+    def check_gateway(self, report, expected):
+        self.assertEqual(report["code"], expected)
+        self.assertFalse(set(report) - {"code", "attempt", "passed", "failed", "status"})
+        if expected != "Reachable":
+            # Keep Linux matrix evidence independent of request and response content.
+            print(json.dumps({"event": "gateway-test", "result": expected}))
+
+    def test_gateway_dns_outage_and_recovery_recheck_the_same_rule(self):
+        policy = dict(
+            self.config,
+            gateway=True,
+            ca=None,
+            origin="packages.example.test",
+            request="GET https://packages.example.test:443/package",
+        )
+        private = socket.getaddrinfo("10.0.0.1", 443, type=socket.SOCK_STREAM)
+        with (
+            patch("socket.getaddrinfo", side_effect=[socket.gaierror, private]) as dns,
+            patch("socket.socket") as sock,
+        ):
+            for expected in ("DnsFailure", "AddressDenied"):
+                payload = bytearray()
+                result = probe.run(policy, payload)
+                self.check_gateway(result, expected)
+                self.assertEqual(payload, b"")
+                self.assertNotIn("example", json.dumps(result))
+            sock.assert_not_called()
+            self.assertEqual(dns.call_count, 2)
+
+        port = self.listen(response=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        public = socket.getaddrinfo("1.1.1.1", 443, type=socket.SOCK_STREAM)
+        connect = socket.socket.connect
+        trust = ssl.create_default_context(cadata=self.ca)
+        with (
+            patch("ssl.create_default_context", return_value=trust),
+            patch("socket.getaddrinfo", return_value=public),
+            patch("socket.socket.connect", lambda s, _: connect(s, ("127.0.0.1", port))),
+        ):
+            self.check_gateway(probe.run(policy, payload), "Reachable")
+            self.assertEqual(payload, b"ok")
+
+    def test_gateway_fetch_exact_origin_and_payload_boundary(self):
+        config = dict(
+            self.config,
+            ca=None,
+            gateway=True,
+            origin="packages.example.test",
+            request="GET https://packages.example.test:443/@scope/tool",
+        )
+        trust = ssl.create_default_context(cadata=self.ca)
+        names = []
+        self.server.set_servername_callback(lambda _, name, context: names.append(name))
+        self.addCleanup(self.server.set_servername_callback, None)
+        for response, expected, data in [
+            (b"200 OK\r\nContent-Length: 5\r\nX-Key: secret\r\n\r\nhello", "Reachable", b"hello"),
+            (
+                b"200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                "Reachable",
+                b"abc",
+            ),
+            (b"302 Found\r\nLocation: https://127.0.0.1/\r\n\r\n", "RedirectDenied", b""),
+            (b"200 OK\r\nContent-Length: 99999999\r\n\r\n", "TooLarge", b""),
+            (b"200 OK\r\nContent-Length: 12\r\n\r\ncut", "ProtocolFailure", b""),
+            (
+                b"200 OK\r\nContent-Length: 1\r\nContent-Length: 5\r\n\r\nhello",
+                "ProtocolFailure",
+                b"",
+            ),
+            (
+                b"200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                "ProtocolFailure",
+                b"",
+            ),
+            (b"200 OK\r\nContent-Length: -1\r\n\r\ncut", "ProtocolFailure", b""),
+            (b"200 OK\r\n\r\ncut", "ProtocolFailure", b""),
+        ]:
+            port = self.listen(response=b"HTTP/1.1 " + response)
+            connect = socket.socket.connect
+            public = socket.getaddrinfo("1.1.1.1", 443, type=socket.SOCK_STREAM)
+            body = bytearray()
+            with (
+                patch("ssl.create_default_context", return_value=trust),
+                patch("socket.getaddrinfo", return_value=public) as dns,
+                patch("socket.socket.connect", lambda s, _: connect(s, ("127.0.0.1", port))),
+            ):
+                report = probe.run(config, body)
+            self.check_gateway(report, expected)
+            self.assertEqual(body, data)
+            self.assertNotIn("secret", json.dumps(report))
+            self.assertNotIn("hello", json.dumps(report))
+            self.assertEqual(names[-1], "packages.example.test")
+            self.assertEqual(dns.call_args.args[:2], ("packages.example.test.", 443))
+            self.assertEqual(dns.call_count, 1)
+            self.assertEqual(
+                self.requests[-1],
+                b"GET /@scope/tool HTTP/1.1\r\nHost: packages.example.test\r\nConnection: close\r\n\r\n",
+            )
+
+    def test_gateway_fetch_denies_ambiguous_or_unapproved_requests_before_dns(self):
+        for raw in [
+            "GET https://fakeorigin.test:443/",
+            "GET https://sub.origin.test:443/",
+            "GET https://origin.test.local:443/",
+            "GET https://origin.test:8443/",
+            "GET https://origin.test:443//other.test",
+            "GET https://origin.test:443/..",
+            "GET https://origin.test:443/\r\nHost: private",
+            "GET https://127.0.0.1:443/",
+            "CONNECT origin.test:443",
+            "GET https://origin.test:443/?secret",
+            "",
+        ]:
+            config = dict(self.config, gateway=True, ca=None, origin="origin.test", request=raw)
+            with patch("socket.getaddrinfo", side_effect=socket.gaierror) as dns:
+                report = probe.run(config, bytearray())
+            self.check_gateway(report, "PolicyDenied")
+            dns.assert_not_called()
+            self.assertNotIn("secret", json.dumps(report))
+
     def test_gateway_rejects_an_override_of_system_trust(self):
         with patch("socket.getaddrinfo", side_effect=socket.gaierror) as dns:
             report = probe.run(dict(self.config, gateway=True))
-        self.assertEqual(report["code"], "PolicyDenied")
+        self.check_gateway(report, "PolicyDenied")
         dns.assert_not_called()
 
     def test_gateway_denies_mixed_answers_before_any_connection(self):
@@ -139,6 +260,7 @@ class Preflight(unittest.TestCase):
             "172.20.1.2",
             "100.64.0.1",
             "169.254.169.254",
+            "168.63.129.16",
             "192.0.0.8",
             "192.88.99.1",
             "198.18.0.1",
@@ -157,7 +279,7 @@ class Preflight(unittest.TestCase):
                     patch("socket.socket") as sock,
                 ):
                     report = probe.run(self.config)
-                self.assertEqual(report["code"], "AddressDenied")
+                self.check_gateway(report, "AddressDenied")
                 self.assertEqual(report["failed"], "Dns")
                 self.assertNotIn(host, json.dumps(report))
                 sock.assert_not_called()
@@ -183,8 +305,8 @@ class Preflight(unittest.TestCase):
             ):
                 first = probe.run(self.config)
                 second = probe.run(self.config)
-            self.assertEqual(first["code"], "RedirectDenied" if redirect else "Reachable")
-            self.assertEqual(second["code"], "AddressDenied")
+            self.check_gateway(first, "RedirectDenied" if redirect else "Reachable")
+            self.check_gateway(second, "AddressDenied")
             self.assertEqual(dns.call_count, 2)
             self.assertEqual(dns.call_args.args[:2], ("api.anthropic.com.", 443))
             self.assertEqual(destinations, [("1.1.1.1", 443)])
@@ -195,7 +317,7 @@ class Preflight(unittest.TestCase):
         for options in ({"proxy": ["127.0.0.1", 1234]}, {"attempts": 2}):
             with patch("socket.getaddrinfo") as dns:
                 report = probe.run(dict(self.config, gateway=True, ca=None, **options))
-            self.assertEqual(report["code"], "PolicyDenied")
+            self.check_gateway(report, "PolicyDenied")
             dns.assert_not_called()
 
     def test_direct_ignores_environment_and_does_not_authenticate(self):

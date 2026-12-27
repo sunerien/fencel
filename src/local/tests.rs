@@ -102,7 +102,7 @@ fn restart_never_replays_start_or_purges_files() {
 }
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     volume: bool,
     exists: bool,
     starts: u32,
@@ -115,8 +115,18 @@ struct Fake {
     probe_lost: bool,
     #[cfg(feature = "local-runtime")]
     gateway_down: bool,
+    #[cfg(feature = "local-runtime")]
+    isolation_failed: bool,
 }
 impl Engine for Fake {
+    #[cfg(feature = "local-runtime")]
+    fn verify_isolation(&self, _: &Resource) -> Result<(), Code> {
+        if self.isolation_failed {
+            Err(Code::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
     #[cfg(feature = "local-runtime")]
     fn verify_gateway(&self, _: &Resource) -> Result<(), Code> {
         if self.gateway_down {
@@ -1090,6 +1100,30 @@ fn gateway_gui_requires_a_new_revision_and_an_explicit_click() {
 
 #[cfg(feature = "local-runtime")]
 #[test]
+fn failed_isolation_check_blocks_even_offline_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(
+        &dir.path().join("state"),
+        Fake {
+            isolation_failed: true,
+            ..Fake::default()
+        },
+    )
+    .unwrap();
+    let result = run.apply(Action::Create {
+        id: 22,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile: 0,
+    });
+    assert_eq!(result, Err(Code::IsolationUnavailable));
+    assert_eq!(run.book.get(22).unwrap().phase, Phase::Retained);
+    assert_eq!((run.engine.stops, run.engine.removes), (1, 1));
+    assert!(run.engine.volume);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
 fn gateway_install_failure_retains_only_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let mut run = Runtime::open(
@@ -1202,5 +1236,269 @@ fn live_gateway_isolates_two_workspaces() {
         let events = result.unwrap();
         assert_eq!(events.lines().count(), 9, "{events}");
         assert!(events.lines().all(|line| line.starts_with("denied ")));
+    }
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn gateway_fetch_preview_is_bound_to_the_workspace() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
+    let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 12;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    client.send(Action::Refresh).unwrap();
+    for (button, request) in [
+        ("Network settings", true),
+        ("Direct", true),
+        ("HTTPS GET", false),
+        ("npm registry", false),
+        ("Save revision", false),
+        ("Use for next sandbox", true),
+        ("Create sandbox", true),
+        ("Review HTTPS access", true),
+        ("Allow one GET", true),
+    ] {
+        if request {
+            serve(&server, &mut run, 12, &mut last).unwrap();
+        }
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, button), "missing {button}");
+        if button == "Allow one GET" {
+            assert!(visible(&ctx, "registry.npmjs.org:443"));
+            assert!(visible(&ctx, "One request · 15 seconds · 1 MiB maximum"));
+        }
+        click(&mut ctx, &mut target, &mut client, button);
+    }
+    serve(&server, &mut run, 12, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Access blocked. Check the running sandbox and its original policy."
+    ));
+    assert_eq!(run.book.profile(1).unwrap().origin, "registry.npmjs.org");
+    assert_eq!(run.engine.starts, 1);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn gateway_fetch_failed_install_and_invalid_edits_do_not_expand_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(
+        &path,
+        Fake {
+            gateway_down: true,
+            ..Fake::default()
+        },
+    )
+    .unwrap();
+    let mut rule = network::Profile {
+        mode: network::Mode::Direct,
+        egress: network::Egress::FetchV1,
+        origin: "registry.npmjs.org".into(),
+        ..network::Profile::default()
+    };
+    let profile = run.save_profile(0, rule.clone()).unwrap();
+    let result = run.apply(Action::Create {
+        id: 11,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile,
+    });
+    assert_eq!(result, Err(Code::GatewayUnavailable));
+    assert_eq!(run.book.get(11).unwrap().phase, Phase::Retained);
+    rule.origin = "*.org".into();
+    assert!(run.save_profile(1, rule).is_err());
+    drop(run);
+    let restored = Runtime::open(&path, Fake::default()).unwrap();
+    assert_eq!(restored.book.profiles.len(), 1);
+    assert_eq!(
+        restored.book.profile(profile).unwrap().origin,
+        "registry.npmjs.org"
+    );
+    assert!(restored.gateway_resource(11, profile).is_err());
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn gateway_fetch_requires_a_recent_matching_preview() {
+    use network::{Egress, Mode, NetOp, Profile};
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let revision = run
+        .save_profile(
+            0,
+            Profile {
+                mode: Mode::Direct,
+                egress: Egress::FetchV1,
+                origin: "one.example.test".into(),
+                ..Profile::default()
+            },
+        )
+        .unwrap();
+    run.apply(Action::Create {
+        id: 73,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile: revision,
+    })
+    .unwrap();
+    let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    client.grant = 87;
+    let mut last = 0;
+    let mut call = |action| {
+        client.send(action).unwrap();
+        ui::serve(&server, &mut run, 87, &mut last).unwrap();
+        client.receive().unwrap();
+        client.state.error
+    };
+    let review = Action::Network {
+        op: NetOp::Review { id: 73, revision },
+    };
+    let allow = Action::Network {
+        op: NetOp::Gateway { id: 73, revision },
+    };
+    assert_eq!(call(Action::Refresh), None);
+    assert_eq!(call(allow), Some(Code::Denied));
+    assert_eq!(call(review), None);
+    assert_eq!(call(Action::Refresh), None);
+    assert_eq!(call(allow), Some(Code::Denied));
+    assert_eq!(call(review), None);
+    assert_eq!(
+        call(Action::Network {
+            op: NetOp::Gateway { id: 74, revision }
+        }),
+        Some(Code::Denied)
+    );
+    assert_eq!(call(allow), Some(Code::Denied));
+    assert_eq!(call(review), None);
+    assert_eq!(call(allow), None);
+    assert_eq!(call(allow), Some(Code::Denied));
+    assert_eq!(call(review), None);
+    run.gateway_preview.as_mut().unwrap().3 -= std::time::Duration::from_secs(31);
+    client.send(allow).unwrap();
+    ui::serve(&server, &mut run, 87, &mut last).unwrap();
+    client.receive().unwrap();
+    assert_eq!(client.state.error, Some(Code::Denied));
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+#[ignore = "requires the selected local ARM64 Docker engine and development image"]
+fn live_gateway_grants_are_private_and_used_once() {
+    use network::{Egress, Finding, Mode, Problem, Profile};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
+    let (a, b) = (random().unwrap(), random().unwrap());
+    eprintln!("disposable grant ids {a:016x} {b:016x}");
+    for (expected, id, name, origin) in [
+        (0, a, Workspace::Studio, "one.example.test"),
+        (1, b, Workspace::Scratch, "two.example.test"),
+    ] {
+        let profile = run
+            .save_profile(
+                expected,
+                Profile {
+                    mode: Mode::Direct,
+                    egress: Egress::FetchV1,
+                    origin: origin.into(),
+                    ..Profile::default()
+                },
+            )
+            .unwrap();
+        run.apply(Action::Create {
+            id,
+            name,
+            template: Template::Dev,
+            profile,
+        })
+        .unwrap();
+    }
+    const CLIENT: &str = r#"import socket,sys,time
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(8)
+for _ in range(100 if sys.argv[1] != 'closed' else 1):
+    try:
+        s.connect('\0fencel.https.v1')
+        break
+    except ConnectionRefusedError:
+        time.sleep(.03)
+else:
+    print('closed')
+    sys.exit()
+s.sendall(sys.argv[1].encode())
+s.shutdown(socket.SHUT_WR)
+print(s.makefile('rb').read().decode())"#;
+    let mut results = vec![];
+    let fetch = |run: &Runtime<Docker>, id, rev, request: &str, fake: bool| {
+        let r = run.book.get(id).unwrap();
+        let cid = r.container.as_deref().unwrap();
+        let engine = &run.engine;
+        std::thread::scope(|s| {
+            let client =
+                s.spawn(|| engine.command(&["exec", cid, "python3", "-I", "-c", CLIENT, request]));
+            let result = if fake {
+                network::fixture_delivery(&mut engine.gateway(r).unwrap())
+            } else {
+                run.gateway(id, rev, &mut || false)
+            };
+            (result.map(|r| r.code), client.join().unwrap())
+        })
+    };
+    let closed = |run: &Runtime<Docker>, id| {
+        run.engine.command(&[
+            "exec",
+            run.book.get(id).unwrap().container.as_deref().unwrap(),
+            "python3",
+            "-I",
+            "-c",
+            CLIENT,
+            "closed",
+        ])
+    };
+    let request = "GET https://one.example.test:443/package";
+    let before = closed(&run, a);
+    results.push(fetch(&run, b, 2, request, false));
+    let delivery = fetch(&run, a, 1, request, true);
+    let after = closed(&run, a);
+    drop(run);
+    let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
+    run.apply(Action::Refresh).unwrap();
+    let restarted = closed(&run, b);
+    for id in [a, b] {
+        run.apply(Action::Stop { id }).unwrap();
+        run.apply(Action::Remove { id }).unwrap();
+        let confirm = run.preview(id).unwrap();
+        run.apply(Action::Purge { id, confirm }).unwrap();
+        if id == a {
+            results.push(fetch(&run, b, 2, request, false));
+        }
+    }
+    for state in [before, after, restarted] {
+        assert_eq!(state.unwrap(), "closed");
+    }
+    assert_eq!(
+        delivery,
+        (Ok(Finding::Reachable), Ok("200\nmock-package".into()))
+    );
+    for pair in results {
+        assert_eq!(
+            pair,
+            (
+                Ok(Finding::Failure(Problem::PolicyDenied)),
+                Ok("000".into())
+            )
+        );
     }
 }

@@ -58,8 +58,12 @@ pub(super) struct Row {
     pub(super) phase: Phase,
     #[serde(rename = "r")]
     profile: u8,
-    #[serde(rename = "g", default, skip_serializing_if = "std::ops::Not::not")]
-    gateway: bool,
+    #[serde(
+        rename = "g",
+        default,
+        skip_serializing_if = "network::Egress::offline"
+    )]
+    gateway: network::Egress,
 }
 impl Snapshot {
     fn at(book: &Book, request: u64) -> Self {
@@ -78,10 +82,13 @@ impl Snapshot {
                     template: r.template,
                     phase: r.phase,
                     profile: r.profile,
-                    gateway: r.phase == Phase::Running
-                        && book
-                            .profile(r.profile)
-                            .is_ok_and(|p| p.egress == network::Egress::ModelsV1),
+                    gateway: if r.phase == Phase::Running {
+                        book.profile(r.profile)
+                            .map(|p| p.egress)
+                            .unwrap_or_default()
+                    } else {
+                        network::Egress::Offline
+                    },
                 })
                 .collect(),
             events: book
@@ -132,6 +139,13 @@ pub(super) fn serve<E: Engine>(
         && req.after == run.book.seq
     {
         return settings::reply(socket, run, req, op);
+    }
+    run.gateway_preview = None;
+    if let Action::Network {
+        op: NetOp::Review { revision, .. } | NetOp::Gateway { revision, .. },
+    } = req.action
+    {
+        network::audit(revision, network::Finding::Failure(network::Problem::Stale));
     }
     if let Action::Files { op } = req.action
         && req.generation == run.book.generation
@@ -357,18 +371,22 @@ impl Client {
                         .muted();
                 }
                 NetOp::Test { .. } | NetOp::Gateway { .. } => {
-                    ui.heading(if matches!(op, NetOp::Gateway { .. }) {
-                        "Checking API status through the gateway"
-                    } else {
-                        "Testing route on this Mac"
-                    });
+                    ui.heading(
+                        if matches!(op, NetOp::Gateway { .. }) && self.state.settings.is_some() {
+                            "Waiting for the sandbox GET · 15 seconds"
+                        } else if matches!(op, NetOp::Gateway { .. }) {
+                            "Checking API status through the gateway"
+                        } else {
+                            "Testing route on this Mac"
+                        },
+                    );
                     if self.cancelled {
                         ui.text("Cancellation requested");
                     } else if ui.button("Cancel check").outline().clicked() {
                         self.cancelled = self.cancel(Action::Network { op: NetOp::Cancel });
                     }
                 }
-                NetOp::Load { .. } => {
+                NetOp::Review { .. } | NetOp::Load { .. } => {
                     ui.heading("Loading network settings");
                 }
                 NetOp::Save { .. } => {
@@ -425,6 +443,9 @@ impl Client {
         if let Some(code) = self.state.error {
             ui.heading(format!("Last operation: {code:?}"));
             let hint = match code {
+                Code::IsolationUnavailable => {
+                    "Network isolation check failed. Compute removed. Refresh to review retained files."
+                }
                 Code::GatewayUnavailable => {
                     "Gateway verification failed. Compute removed. Refresh to review retained files."
                 }
@@ -484,7 +505,11 @@ impl Client {
                     };
                     ui.text(format!("Next check · {route} (r{})", self.next.0))
                         .text_sm();
-                    if self.next.2 == network::Egress::ModelsV1 {
+                    if self.next.2 == network::Egress::FetchV1 {
+                        ui.text("HTTPS GET · Approval per request")
+                            .text_sm()
+                            .font_medium();
+                    } else if self.next.2 == network::Egress::ModelsV1 {
                         ui.text("Gateway v1 · API status only")
                             .text_sm()
                             .font_medium();
@@ -557,7 +582,17 @@ impl Client {
                     if self.pending {
                         continue;
                     }
-                    if row.gateway {
+                    if row.gateway == network::Egress::FetchV1
+                        && ui.button("Review HTTPS access").small().outline().clicked()
+                    {
+                        action = Some(Action::Network {
+                            op: NetOp::Review {
+                                id,
+                                revision: row.profile,
+                            },
+                        });
+                    }
+                    if row.gateway == network::Egress::ModelsV1 {
                         ui.text("GET api.anthropic.com · No key").text_sm().muted();
                         if ui.button("Check API status").small().outline().clicked() {
                             action = Some(Action::Network {
@@ -993,7 +1028,7 @@ fn network_full_dashboard_fits_a_local_datagram() {
                 template: Template::Assistant,
                 phase,
                 profile: network::MAX_PROFILES as u8,
-                gateway: true,
+                gateway: network::Egress::ModelsV1,
             })
             .collect(),
         events: vec![Activity { seq: id, id, phase }; 5],

@@ -1,5 +1,6 @@
 """One controller-owned probe. Input is a validated route, never a URL or shell command."""
 
+import http.client
 import ipaddress
 import json
 import re
@@ -43,6 +44,7 @@ def public_destination(answer):
     return (
         address[1] == 443
         and ip.is_global
+        and ip != ipaddress.IPv4Address("168.63.129.16")  # Azure platform services
         and not ip.is_multicast
         and not ip.is_reserved
         and ip not in ipaddress.IPv4Network("192.0.0.0/24")
@@ -50,9 +52,66 @@ def public_destination(answer):
     )
 
 
-def attempt(config, context, deadline, report):
+MAX_BODY = 1024 * 1024
+
+
+def fetch_path(host, request):
+    # The saved policy supplies the authority. No secondary URL parser,
+    # client-controlled headers, CONNECT tunnel, query string or redirect.
+    if (
+        not 1 <= len(host) <= 128
+        or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+        or host.rsplit(".", 1)[1] in {"localhost", "local", "internal", "arpa", "onion"}
+        or host == MODEL
+    ):
+        return None
+    prefix = f"GET https://{host}:443"
+    if len(request) > 1024 or not request.startswith(prefix):
+        return None
+    path = request[len(prefix) :]
+    if not re.fullmatch(r"/[a-zA-Z0-9@._/~-]*", path) or "//" in path:
+        return None
+    if any(part in (".", "..") for part in path.split("/")):
+        return None
+    return path
+
+
+def fetch(tls, host, path, report, body):
+    tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+    with http.client.HTTPResponse(tls) as response:
+        response.begin()
+        report["status"] = response.status
+        if 300 <= response.status < 400:
+            return "RedirectDenied"
+        if response.status < 200 or response.status > 599:
+            return "ProtocolFailure"
+        # Require unambiguous framing. A close alone cannot prove completeness.
+        lengths = response.headers.get_all("Content-Length", [])
+        encodings = response.headers.get_all("Transfer-Encoding", [])
+        if response.headers.defects or len(encodings) + len(lengths) > 1:
+            return "ProtocolFailure"
+        if lengths and not re.fullmatch(r"[0-9]+", lengths[0]):
+            return "ProtocolFailure"
+        if encodings and not response.chunked:
+            return "ProtocolFailure"
+        length = response.length
+        if length is None and not response.chunked:
+            return "ProtocolFailure"
+        if length is not None and length > MAX_BODY:
+            return "TooLarge"
+        data = response.read(MAX_BODY + 1)
+        if len(data) > MAX_BODY:
+            return "TooLarge"
+        if length is not None and len(data) != length:
+            return "ProtocolFailure"
+        body.extend(data)
+    return "Reachable"
+
+
+def attempt(config, context, deadline, report, path, body):
     proxy = config["proxy"]
-    target = proxy or (MODEL, 443)
+    host = config.get("origin", MODEL)
+    target = proxy or (host, 443)
     passed = report["passed"]
 
     def begin(stage, seconds, conn=None):
@@ -73,7 +132,7 @@ def attempt(config, context, deadline, report):
         # Use the absolute name once. Check the entire answer before truncating
         # and dial only the numeric addresses in that same answer.
         addresses = socket.getaddrinfo(
-            MODEL + ".",
+            host + ".",
             443,
             family=socket.AF_INET,
             type=socket.SOCK_STREAM,
@@ -122,18 +181,28 @@ def attempt(config, context, deadline, report):
                 return "ProxyRefused"
             passed.append("Connect")
         begin("Tls", config["connect"], conn)
-        with context.wrap_socket(conn, server_hostname=MODEL) as tls:
+        with context.wrap_socket(conn, server_hostname=host) as tls:
             passed.append("Tls")
             begin("Endpoint", config["read"], tls)
-            report["status"] = exchange(tls, GET)
-            if config.get("gateway") and 300 <= report["status"] < 400:
-                return "RedirectDenied"
+            if path is not None:
+                result = fetch(tls, host, path, report, body)
+                if result != "Reachable":
+                    return result
+            else:
+                report["status"] = exchange(tls, GET)
+                if config.get("gateway") and 300 <= report["status"] < 400:
+                    return "RedirectDenied"
             passed.append("Endpoint")
             report["failed"] = None
             return "Reachable"
 
 
-def run(config):
+def run(config, body=None):
+    path = None
+    if "origin" in config or "request" in config:
+        path = fetch_path(config.get("origin", ""), config.get("request", ""))
+        if path is None or not config.get("gateway") or body is None:
+            return {"code": "PolicyDenied", "passed": [], "attempt": 0}
     if config.get("gateway") and (
         config["proxy"] is not None or config["attempts"] != 1 or config["ca"] is not None
     ):
@@ -150,7 +219,7 @@ def run(config):
         for number in range(1, config["attempts"] + 1):
             report = {"passed": [], "attempt": number}
             try:
-                code = attempt(config, context, deadline, report)
+                code = attempt(config, context, deadline, report, path, body)
             except (TimeoutError, socket.timeout):
                 code = "Timeout"
             except socket.gaierror:
@@ -159,7 +228,7 @@ def run(config):
                 code = "Certificate"
             except ssl.SSLError:
                 code = "TlsFailure"
-            except (ValueError, OSError):
+            except (ValueError, OSError, http.client.HTTPException):
                 code = "ProtocolFailure"
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -173,7 +242,12 @@ def run(config):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(json.load(sys.stdin))))
+        payload = bytearray()
+        result = run(json.load(sys.stdin), payload)
+        # Binary payload travels only on the private pipe to the guest.
+        sys.stdout.buffer.write(json.dumps(result).encode("ascii") + b"\n")
+        if result["code"] == "Reachable":
+            sys.stdout.buffer.write(payload)
     except Exception:
         # Never emit exception text, hostnames, response data or environment values.
         sys.exit(1)

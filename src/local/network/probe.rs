@@ -64,18 +64,46 @@ impl<E: Engine> Runtime<E> {
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<Report, Problem> {
         profile.check(site)?;
+        if profile.egress == Egress::FetchV1 {
+            return Err(Problem::PolicyDenied);
+        }
+        self.worker(profile, None, cancel).map(|(report, _)| report)
+    }
+
+    pub(super) fn fetch(
+        &self,
+        profile: &Profile,
+        request: &str,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Result<(Report, Vec<u8>), Problem> {
+        profile.check(Site::Mac)?;
+        if profile.egress != Egress::FetchV1 {
+            return Err(Problem::PolicyDenied);
+        }
+        self.worker(profile, Some(request), cancel)
+    }
+
+    fn worker(
+        &self,
+        profile: &Profile,
+        request: Option<&str>,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Result<(Report, Vec<u8>), Problem> {
         if self.stalled {
             return Err(Problem::Unavailable);
         }
         let proxy = match profile.route() {
             Route::Offline => {
-                return Ok(Report {
-                    code: Finding::Offline,
-                    attempt: 0,
-                    passed: vec![],
-                    failed: None,
-                    status: None,
-                });
+                return Ok((
+                    Report {
+                        code: Finding::Offline,
+                        attempt: 0,
+                        passed: vec![],
+                        failed: None,
+                        status: None,
+                    },
+                    vec![],
+                ));
             }
             Route::Proxy => Some(profile.proxy().ok_or(Problem::InvalidProfile)?),
             Route::Direct | Route::ExplicitBypass => None,
@@ -97,10 +125,14 @@ impl<E: Engine> Runtime<E> {
             }
         };
         let (connect, read, total) = profile.budget.seconds();
-        let input = serde_json::json!({
+        let mut input = serde_json::json!({
             "proxy":proxy, "ca":ca, "connect":connect,"read":read,"total":total,
-            "attempts":profile.attempts, "gateway":profile.egress == Egress::ModelsV1
+            "attempts":profile.attempts, "gateway":profile.egress != Egress::Offline
         });
+        if let Some(request) = request {
+            input["origin"] = profile.origin.clone().into();
+            input["request"] = request.into();
+        }
         if cancel() {
             return Err(Problem::Cancelled);
         }
@@ -122,15 +154,37 @@ impl<E: Engine> Runtime<E> {
             .spawn()
             .map_err(|_| Problem::Unavailable)?;
         let stdin = child.stdin.take().expect("piped stdin");
-        std::thread::scope(|scope| {
+        let out = child.stdout.take().expect("piped stdout");
+        let bytes = std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                out.take(1024 * 1024 + 1025).read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            });
             let writer = scope.spawn(move || serde_json::to_writer(stdin, &input));
             wait_worker(&mut child, total, cancel)?;
             writer
                 .join()
                 .map_err(|_| Problem::Unavailable)?
+                .map_err(|_| Problem::Unavailable)?;
+            reader
+                .join()
+                .map_err(|_| Problem::Unavailable)?
                 .map_err(|_| Problem::Unavailable)
         })?;
-        let out = child.stdout.take().ok_or(Problem::Unavailable)?;
-        serde_json::from_reader(out.take(1024)).map_err(|_| Problem::Unavailable)
+        let split = bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .filter(|&n| n < 1024)
+            .ok_or(Problem::Unavailable)?;
+        let report: Report =
+            serde_json::from_slice(&bytes[..split]).map_err(|_| Problem::Unavailable)?;
+        let body = &bytes[split + 1..];
+        if body.len() > 1024 * 1024
+            || (!body.is_empty() && (request.is_none() || report.code != Finding::Reachable))
+        {
+            return Err(Problem::ProtocolFailure);
+        }
+        Ok((report, body.to_vec()))
     }
 }
