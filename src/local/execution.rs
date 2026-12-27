@@ -6,8 +6,12 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod code;
 #[cfg(test)]
 mod tests;
+pub(super) use code::{Language, Service};
+#[cfg(test)]
+mod code_tests;
 const BUDGET: u64 = 16384;
 const RING: u64 = 16384;
 
@@ -15,6 +19,12 @@ const RING: u64 = 16384;
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Op {
     List,
+    ReviewCode {
+        language: Language,
+    },
+    StartCode {
+        session: u64,
+    },
     Start {
         session: u64,
     },
@@ -60,6 +70,8 @@ pub(super) struct Spec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Fault {
+    Key,
+    Installation,
     Denied,
     Busy,
     Missing,
@@ -212,6 +224,10 @@ struct Journal {
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Page {
+    Code {
+        workspace: Workspace,
+        review: Option<(u64, Language, [u8; 4])>,
+    },
     List(bool, Vec<(u64, bool, Option<State>)>),
     Session {
         session: u64,
@@ -262,7 +278,7 @@ fn exchange(mut cmd: Command, data: &[u8]) -> Response<Frame> {
 }
 
 impl<E: Engine> Runtime<E> {
-    pub(super) fn execute(&self, id: u64, op: Op, payload: Option<Payload>) -> Response<Page> {
+    pub(super) fn execute(&mut self, id: u64, op: Op, payload: Option<Payload>) -> Response<Page> {
         let r = self.book.get(id).map_err(|_| Fault::Denied)?;
         let name = filename(id);
         let mut journal: Journal = match self
@@ -285,7 +301,38 @@ impl<E: Engine> Runtime<E> {
         {
             return Err(Fault::Denied);
         }
+        let code = self
+            .book
+            .profile(r.profile)
+            .map_err(|_| Fault::Denied)?
+            .egress
+            == network::Egress::CodeV1;
+        let fresh = code && r.phase == Phase::Running && journal.entries.is_empty();
+        let mut grant = None;
         let session = match op {
+            Op::List if payload.is_none() && fresh => {
+                return Ok(Page::Code {
+                    workspace: r.name,
+                    review: None,
+                });
+            }
+            Op::ReviewCode { .. } | Op::StartCode { .. }
+                if !fresh || payload.is_some() || r.template != Template::Assistant =>
+            {
+                return Err(Fault::Denied);
+            }
+            Op::ReviewCode { language } => {
+                self.gateway_resource(id, r.profile)
+                    .map_err(|_| Fault::Denied)?;
+                return self.code.review(&self.book, r, language);
+            }
+            Op::StartCode { session } => {
+                self.gateway_resource(id, r.profile)
+                    .map_err(|_| Fault::Denied)?;
+                grant = Some(self.code.approve(&self.book, r, session)?);
+                session
+            }
+            Op::Start { .. } if code => return Err(Fault::Denied),
             Op::List if payload.is_none() => {
                 return Ok(Page::List(
                     r.phase == Phase::Running,
@@ -304,8 +351,17 @@ impl<E: Engine> Runtime<E> {
             | Op::Cancel { session, .. }
             | Op::Resize { session, .. } => session,
         };
-        let pty = matches!(&payload, Some(Payload::Start(spec)) if spec.pty);
-        let data = packet(op, payload)?;
+        let pty = code || matches!(&payload, Some(Payload::Start(spec)) if spec.pty);
+        let data = if grant.is_some() {
+            Vec::new()
+        } else {
+            packet(op, payload)?
+        };
+        let op = if grant.is_some() {
+            Op::Start { session }
+        } else {
+            op
+        };
         let index = journal.entries.iter().position(|e| e.session == session);
         let starting = matches!(op, Op::Start { .. });
         if session == 0 || starting && index.is_some() {
@@ -329,7 +385,12 @@ impl<E: Engine> Runtime<E> {
         {
             return Err(Fault::Denied);
         }
-        let worker = self.engine.session_worker(r).map_err(|_| Fault::Denied)?;
+        let worker = if code && starting {
+            self.engine.code_worker(r)
+        } else {
+            self.engine.session_worker(r)
+        }
+        .map_err(|_| Fault::Denied)?;
         let save = |j: &Journal| {
             self.store
                 .write_json(&name, j, BUDGET)
@@ -352,8 +413,13 @@ impl<E: Engine> Runtime<E> {
             save(&journal)?;
             journal.entries.len() - 1
         };
-        let frame = match exchange(worker, &data) {
-            Err(Fault::Busy) if starting => {
+        let response = if let Some((key, language)) = grant {
+            self.code.launch(worker, session, key, language)
+        } else {
+            exchange(worker, &data)
+        };
+        let frame = match response {
+            Err(Fault::Busy) if starting && !code => {
                 journal.entries.pop();
                 save(&journal)?;
                 return Err(Fault::Busy);

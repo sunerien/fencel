@@ -282,6 +282,23 @@ impl Engine for Docker {
         Ok(cmd)
     }
     #[cfg(feature = "local-runtime")]
+    fn code_worker(&self, r: &Resource) -> Result<Command, Code> {
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            "--user",
+            "10001:10001",
+            r.container.as_deref().ok_or(Code::Denied)?,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/code_guest.py"),
+        ]);
+        Ok(cmd)
+    }
+    #[cfg(feature = "local-runtime")]
     fn session_worker(&self, r: &Resource) -> Result<Command, Code> {
         let mut cmd = self.client();
         cmd.args([
@@ -335,7 +352,7 @@ impl Engine for Docker {
     #[cfg(feature = "local-runtime")]
     fn transfer(&self, r: &Resource, write: bool, option: &str) -> Result<Command, Code> {
         self.context()?;
-        if !self.volume(r)? || r.image != r.template.config() {
+        if !self.volume(r)? || !r.recognized_image() {
             return Err(Code::Denied);
         }
         let mount = format!(

@@ -137,9 +137,11 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Fault>) -> Option<Actio
         .mono()
         .text_sm();
         if !impact.eligible {
-            ui.text(
-                "Offline delivery requires a fresh sandbox. Review paid messages in Claude API.",
-            )
+            ui.text(if slot.purpose() == Purpose::Code {
+                "Review paid access in Claude Code. Stop the session before revoking its key."
+            } else {
+                "Offline delivery requires a fresh sandbox. Review paid messages in Claude API."
+            })
             .text_sm();
         }
     }

@@ -5,11 +5,14 @@ use execution::{Chunk, Fault, Frame, Op, Outcome, Page, Payload, Spec, State as 
 #[derive(Default)]
 struct Text(String);
 
+fn safe(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')
+}
+
 impl vte::Perform for Text {
     fn print(&mut self, c: char) {
-        if !c.is_control()
-            && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')
-        {
+        if safe(c) {
             self.0.push(c);
         }
     }
@@ -28,6 +31,7 @@ impl vte::Perform for Text {
 #[derive(Default)]
 struct Stream {
     parser: vte::Parser,
+    screen: Option<vt100::Parser>,
     text: Text,
     cursor: u64,
     dropped: u64,
@@ -41,13 +45,22 @@ impl Stream {
             self.dropped += chunk.offset - self.cursor;
             self.parser = vte::Parser::new();
             self.text.0.clear();
+            if self.screen.is_some() {
+                self.screen = Some(vt100::Parser::default());
+            }
             self.cursor = chunk.offset;
         }
         // Mutation acknowledgements may overlap already displayed bytes.
         let Some(fresh) = bytes.get((self.cursor - chunk.offset) as usize..) else {
             return;
         };
-        self.parser.advance(&mut self.text, fresh);
+        if let Some(screen) = &mut self.screen {
+            screen.process(fresh);
+            self.text.0 = screen.screen().contents();
+            self.text.0.retain(|c| c == '\n' || safe(c));
+        } else {
+            self.parser.advance(&mut self.text, fresh);
+        }
         self.cursor += fresh.len() as u64;
         let s = &mut self.text.0;
         if s.len() > 16384 {
@@ -61,11 +74,12 @@ impl Stream {
             ui.text(format!("{} / {total} bytes", self.cursor))
                 .muted()
                 .text_sm();
-            if ui
-                .button(if self.expanded { "Tail" } else { "History" })
-                .small()
-                .outline()
-                .clicked()
+            if self.screen.is_none()
+                && ui
+                    .button(if self.expanded { "Tail" } else { "History" })
+                    .small()
+                    .outline()
+                    .clicked()
             {
                 self.expanded = !self.expanded;
             }
@@ -92,7 +106,7 @@ impl Stream {
             .children(|ui| {
                 ui.text(if s.is_empty() {
                     "…"
-                } else if self.expanded {
+                } else if self.screen.is_some() || self.expanded {
                     s
                 } else {
                     &tail[start..]
@@ -107,6 +121,8 @@ impl Stream {
 #[derive(Default)]
 pub(super) struct State {
     pub id: u64,
+    pub code: bool,
+    preference: String,
     pub polling: bool,
     pub payload: Option<Payload>,
     queued: Option<Action>,
@@ -140,6 +156,7 @@ impl State {
     pub fn failed(&mut self) {
         *self = Self {
             id: self.id,
+            code: self.code,
             ..Default::default()
         };
     }
@@ -147,6 +164,9 @@ impl State {
         if let Page::Session { session, frame, .. } = page {
             if self.session != Some(*session) {
                 self.out = Stream::default();
+                if self.code {
+                    self.out.screen = Some(vt100::Parser::default());
+                }
                 self.err = Stream::default();
                 self.session = Some(*session);
             }
@@ -155,6 +175,7 @@ impl State {
         } else {
             *self = Self {
                 id: self.id,
+                code: self.code,
                 argv: r#"["pwd"]"#.into(),
                 cwd: "/workspace".into(),
                 ..Default::default()
@@ -259,6 +280,9 @@ impl State {
                 op = Some(Op::Cancel { session, seq })
             }
         });
+        if self.code && running {
+            ui.text("Choose the temporary key in Claude Code. Review each trust and file prompt. Send text, then Enter.").muted().text_sm();
+        }
         if running && pty {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text_input(&mut self.input)
@@ -271,7 +295,11 @@ impl State {
                     self.stage(s)
                 }
                 let send = ui.button("Send").small().outline().clicked();
-                let enter = ui.button("Enter").small().clicked();
+                let enter = ui
+                    .button("Enter")
+                    .small()
+                    .disabled(self.code && !self.input.is_empty())
+                    .clicked();
                 if send || enter {
                     if self.input.len() + usize::from(enter) > 800
                         || self.input.chars().any(char::is_control)
@@ -282,7 +310,7 @@ impl State {
                         self.warning = false;
                         let mut s = std::mem::take(&mut self.input);
                         if enter {
-                            s.push('\n')
+                            s.push(if self.code { '\r' } else { '\n' })
                         }
                         self.payload = Some(Payload::Input(s));
                         op = Some(Op::Input { session, seq });
@@ -293,7 +321,10 @@ impl State {
                 for (label, c) in [
                     ("Ctrl-C", "\x03"),
                     ("Ctrl-D", "\x04"),
+                    ("Ctrl-L", "\x0c"),
                     ("Tab", "\t"),
+                    ("Esc", "\x1b"),
+                    ("⌫", "\x7f"),
                     ("↑", "\x1b[A"),
                     ("↓", "\x1b[B"),
                 ] {
@@ -302,6 +333,8 @@ impl State {
                         op = Some(Op::Input { session, seq });
                     }
                 }
+            });
+            ui.row().gap(8).children(|ui| {
                 for (rows, cols) in [(24, 80), (36, 120), (48, 160)] {
                     if ui
                         .button(format!("{cols} × {rows}"))
@@ -309,6 +342,9 @@ impl State {
                         .outline()
                         .clicked()
                     {
+                        if let Some(screen) = &mut self.out.screen {
+                            screen.set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+                        }
                         op = Some(Op::Resize {
                             session,
                             seq,
@@ -339,7 +375,7 @@ impl State {
         let id = self.id;
         let exec = |op| Action::Execution { id, op };
         ui.row().w_fill().gap(16).items_center().children(|ui| {
-            ui.heading("Terminal");
+            ui.heading(if self.code { "Claude Code" } else { "Terminal" });
             ui.text(format!("{id:016x}")).mono().text_sm().muted();
             if ui.button("Sessions").outline().small().clicked() {
                 action = Some(exec(Op::List))
@@ -369,6 +405,10 @@ impl State {
         match page {
             Err(fault) => {
                 ui.text(match fault {
+                    Fault::Key => "Check the workspace Code key and unlock Keychain.",
+                    Fault::Installation => {
+                        "Check the assistant image, isolation and writable workspace."
+                    }
                     Fault::Busy => {
                         "Buffer or session limit reached. Inspect sessions before retrying."
                     }
@@ -380,6 +420,58 @@ impl State {
                     }
                     Fault::Invalid => "Invalid request or response. Nothing was retried.",
                 });
+            }
+            Ok(Page::Code { workspace, review }) => {
+                ui.text(format!(
+                    "{workspace:?} · Claude Code {} · API key only · No subscription, OAuth or SSH",
+                    crate::domain::CATALOG.claude.version
+                ))
+                .font_semibold();
+                ui.text("Fresh HOME · Container isolation only · No nested sandbox or host configuration").text_sm();
+                ui.text("Native permissions apply. Only trust projects you have reviewed. Never paste a key.").text_sm();
+                if let Some((session, language, hash)) = review {
+                    ui.text(format!(
+                        "Code key {:02x}{:02x}{:02x}{:02x} · Language {language:?}",
+                        hash[0], hash[1], hash[2], hash[3]
+                    ))
+                    .mono();
+                    ui.text("Allow the agent and workspace processes to send code and tool results to api.anthropic.com?").font_medium();
+                    ui.text(
+                        "Up to 8 paid Messages requests in 10 minutes. Model and cost may vary.",
+                    )
+                    .text_sm();
+                    ui.text("Review expires in 30s. Closing the window keeps access active. Cancel or stop to end it.")
+                        .text_sm();
+                    if ui.button("Approve paid session").primary().clicked() {
+                        op = Some(Op::StartCode { session: *session })
+                    }
+                } else {
+                    ui.text(
+                        "Optional settings import · Only English or Chinese language is allowed",
+                    )
+                    .text_sm();
+                    ui.text_input(&mut self.preference)
+                        .aria_label("Language JSON")
+                        .placeholder(r#"{"language":"English"}"#)
+                        .max_length(80);
+                    if ui.button("Review Claude Code").primary().clicked() {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Settings {
+                            language: execution::Language,
+                        }
+                        let language = if self.preference.is_empty() {
+                            Some(execution::Language::Default)
+                        } else {
+                            serde_json::from_str::<Settings>(&self.preference)
+                                .ok()
+                                .map(|s| s.language)
+                                .filter(|l| *l != execution::Language::Default)
+                        };
+                        self.warning = language.is_none();
+                        op = language.map(|language| Op::ReviewCode { language });
+                    }
+                }
             }
             Ok(Page::Archive { record }) => {
                 ui.text(format!("Session {:016x}", record.session)).mono();
@@ -396,7 +488,11 @@ impl State {
                 ));
             }
             Ok(Page::List(running, entries)) => {
-                if *running {
+                if self.code && *running {
+                    ui.text(
+                        "One launch per sandbox. Open the existing session to inspect or reattach.",
+                    );
+                } else if *running {
                     op = self.form(ui);
                 } else {
                     ui.text("Sandbox offline · only recorded outcomes are available.");
@@ -431,7 +527,7 @@ impl State {
                 op = self.session(ui, *session, *pty, frame);
                 if op.is_none()
                     && !pending
-                    && elapsed >= Duration::from_millis(250)
+                    && (self.out.cursor < frame.out.total || elapsed >= Duration::from_millis(250))
                     && (frame.result.state == Status::Running
                         || self.out.cursor < frame.out.total
                         || self.err.cursor < frame.err.total)
@@ -444,7 +540,9 @@ impl State {
                 }
             }
         }
-        if self.warning {
+        if self.warning && matches!(page, Ok(Page::Code { .. })) {
+            ui.text("Only a language field with English or Chinese is accepted.");
+        } else if self.warning {
             ui.text("Check argv, directory and size. Use one line of input up to 800 bytes.");
         }
         let choice = action.or(op.map(exec));
@@ -737,4 +835,115 @@ mod tests {
             Action::Refresh
         );
     }
+}
+
+#[cfg(test)]
+mod code_view {
+    use super::*;
+    use crate::tests::{click, visible};
+
+    #[test]
+    fn code_entry_requires_explicit_review_and_filters_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Runtime::open(
+            &dir.path().join("state"),
+            crate::local::tests::Fake::default(),
+        )
+        .unwrap();
+        run.code.key = Some(b"synthetic-code-secret".to_vec());
+        let (view, server) = UnixDatagram::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut client = Client::new(view).unwrap();
+        client.grant = 22;
+        let mut last = 0;
+        let mut ctx = cpui::Context::new(theme());
+        let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+        client.send(Action::Refresh).unwrap();
+        for (label, request) in [
+            ("Network settings", true),
+            ("Direct", true),
+            ("Claude Code", false),
+            ("Save revision", false),
+            ("Use for next sandbox", true),
+            ("Assistant", true),
+            ("Create sandbox", false),
+            ("Claude Code", true),
+            ("Review Claude Code", true),
+        ] {
+            if request {
+                serve(&server, &mut run, 22, &mut last).unwrap();
+            }
+            ctx.frame(&mut target, &mut client);
+            assert!(visible(&ctx, label), "{label}");
+            if label == "Review Claude Code" {
+                assert!(client.terminal.code);
+                assert!(!visible(&ctx, "Open shell") && !visible(&ctx, "Approve paid session"));
+                client.terminal.preference = r#"{"language":"Chinese","hooks":{}}"#.into();
+                click(&mut ctx, &mut target, &mut client, label);
+                assert!(client.terminal.warning && !client.pending);
+                client.terminal.preference = r#"{"language":"Chinese"}"#.into();
+            }
+            click(&mut ctx, &mut target, &mut client, label);
+        }
+        serve(&server, &mut run, 22, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, "Approve paid session"));
+        assert!(matches!(
+            client.state.execution,
+            Some(Ok(Page::Code {
+                review: Some((_, execution::Language::Chinese, _)),
+                ..
+            }))
+        ));
+        assert!(
+            run.store
+                .read_bounded(&execution::filename(client.terminal.id), 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn code_screen_applies_native_cursor_motion_without_control_effects() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut stream = Stream {
+            screen: Some(vt100::Parser::default()),
+            ..Default::default()
+        };
+        let bytes = b"Trust\x1b[7Gfolder?\r\n> No\r\x1b[K> Yes\x1b]52;c;secret\x07";
+        stream.append(&Chunk {
+            offset: 0,
+            total: bytes.len() as u64,
+            data: STANDARD.encode(bytes),
+        });
+        assert_eq!(stream.text.0, "Trust folder?\n> Yes");
+    }
+}
+
+#[cfg(test)]
+pub(in crate::local) fn launch_code_view(run: &mut Runtime<Docker>) -> u64 {
+    use crate::tests::{click, visible};
+    let (view, server) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 22;
+    let mut last = 0;
+    let mut ctx = cpui::Context::new(theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    client.send(Action::Refresh).unwrap();
+    for label in ["Claude Code", "Review Claude Code", "Approve paid session"] {
+        serve(&server, run, 22, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, label));
+        click(&mut ctx, &mut target, &mut client, label);
+    }
+    serve(&server, run, 22, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(&ctx, "Cancel process"));
+    assert!(client.terminal.out.screen.is_some());
+    client.terminal.session.unwrap()
 }

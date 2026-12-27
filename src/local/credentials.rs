@@ -78,7 +78,11 @@ pub(super) mod platform;
 pub(super) type Key = Zeroizing<Vec<u8>>;
 
 pub(super) fn api_key(workspace: Workspace, generation: u64) -> ResultOf<Key> {
-    let slot = SecretRef::new(workspace, Purpose::Api);
+    client_key(workspace, generation, Purpose::Api)
+}
+
+pub(super) fn client_key(workspace: Workspace, generation: u64, purpose: Purpose) -> ResultOf<Key> {
+    let slot = SecretRef::new(workspace, purpose);
     let key = platform::system()?
         .read(&slot.account(generation))?
         .ok_or(Fault::Missing)?;

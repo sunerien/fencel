@@ -196,7 +196,12 @@ impl Book {
             if r.id == 0
                 || usize::from(r.profile) > self.profiles.len()
                 || r.nonce == 0
-                || r.image != r.template.config()
+                || !r.recognized_image()
+                || (self
+                    .profile(r.profile)
+                    .is_ok_and(|p| p.egress == network::Egress::CodeV1)
+                    && (r.template != Template::Assistant
+                        || r.image != Template::Assistant.config()))
                 || r.created == 0
                 || r.operation == 0
                 || r.operation > self.seq
@@ -214,7 +219,14 @@ impl Book {
     }
 }
 
+// Retain recovery and export for pre-Bash workspaces, including tombstones.
+const LEGACY_ASSISTANT: &str =
+    "sha256:1ea2435683d7fe8275193744155b68f278efa41cf523191f60b76220672deac2";
 impl Resource {
+    fn recognized_image(&self) -> bool {
+        self.image == self.template.config()
+            || self.template == Template::Assistant && self.image == LEGACY_ASSISTANT
+    }
     fn active(&self) -> bool {
         !matches!(self.phase, Phase::Retained | Phase::Purging | Phase::Purged)
     }
@@ -240,6 +252,10 @@ trait Engine {
     }
     #[cfg(feature = "local-runtime")]
     fn api_document(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
+    fn code_worker(&self, _: &Resource) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
     #[cfg(feature = "local-runtime")]
@@ -291,6 +307,8 @@ struct Runtime<E> {
     gateway_preview: Option<(u64, u8, u64, std::time::Instant)>,
     #[cfg(feature = "local-runtime")]
     api_service: api::Service,
+    #[cfg(feature = "local-runtime")]
+    code: execution::Service,
     stalled: bool,
 }
 
@@ -337,6 +355,8 @@ impl<E: Engine> Runtime<E> {
             gateway_preview: None,
             #[cfg(feature = "local-runtime")]
             api_service: api::Service::default(),
+            #[cfg(feature = "local-runtime")]
+            code: execution::Service::default(),
             stalled: false,
         })
     }
@@ -426,9 +446,16 @@ impl<E: Engine> Runtime<E> {
                 template,
                 profile,
             } => {
-                self.book
+                if self
+                    .book
                     .profile(profile)
-                    .map_err(|_| Code::InvalidConfig)?;
+                    .map_err(|_| Code::InvalidConfig)?
+                    .egress
+                    == network::Egress::CodeV1
+                    && template != Template::Assistant
+                {
+                    return Err(Code::InvalidConfig);
+                }
                 if let Ok(old) = self.book.get(id) {
                     return if old.name == name && old.template == template && old.profile == profile
                     {
