@@ -441,3 +441,39 @@ fn expired_reviews_and_other_gateways_fail_closed() {
     }
     assert!(run.store.response_file(71, 0, false).is_err());
 }
+
+// A concurrent spawn can temporarily hold the same open file description.
+// Completion must become observable even before that duplicate disappears.
+#[test]
+fn cancelled_worker_releases_its_lock_with_a_duplicate_still_open() {
+    let (_dir, mut run) = setup(Fake::default());
+    run.api(71, Op::Review, Some(draft()), key, fixture)
+        .unwrap();
+    let permit = run.api_service.preview.take().unwrap();
+    let resource = run.book.get(71).unwrap();
+    let mut file = run.store.response_file(71, 0, true).unwrap();
+    Meta::new(&run.book, resource, &permit)
+        .reserve(&mut file)
+        .unwrap();
+    let duplicate = file.try_clone().unwrap();
+    run.api_service
+        .launch(
+            fixture(),
+            file,
+            None,
+            key(Workspace::Studio).unwrap(),
+            permit,
+        )
+        .unwrap();
+    let current = || {
+        record::list(&run.store, run.book.generation, resource)
+            .unwrap()
+            .remove(0)
+    };
+    let active = current();
+    assert_eq!(active.reply.state, State::Streaming);
+    active.cancel().unwrap();
+    drop(run.api_service);
+    assert_eq!(current().reply.state, State::Cancelled);
+    drop(duplicate);
+}

@@ -201,6 +201,11 @@ impl Service {
                 let _ = file.write_all_at(b"2", 0);
             }
             let _ = file.sync_all();
+            // A duplicate can outlive this thread during a concurrent spawn.
+            // Release the writer lock once the adapter has stopped writing.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = file.unlock();
+            }
         }));
         input
             .write_all(&key)
