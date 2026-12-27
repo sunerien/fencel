@@ -6,6 +6,8 @@ mod credentials;
 #[cfg(feature = "local-runtime")]
 mod execution;
 #[cfg(feature = "local-runtime")]
+mod remote;
+#[cfg(feature = "local-runtime")]
 mod transfer;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
@@ -51,6 +53,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Host {
+        op: remote::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Api {
         id: u64,
@@ -280,6 +286,9 @@ trait Engine {
     fn transfer(&self, _: &Resource, _: bool, _: &str) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
+    fn remote(&self) -> bool {
+        false
+    }
     fn context(&self) -> Result<String, Code>;
     fn volume(&self, r: &Resource) -> Result<bool, Code>;
     fn allocate(&mut self, r: &Resource) -> Result<(), Code>;
@@ -294,6 +303,8 @@ trait Engine {
 type Publisher = Box<dyn Fn(&Book)>;
 
 struct Runtime<E> {
+    #[cfg(feature = "local-runtime")]
+    hosts: remote::Manager,
     store: Store,
     book: Book,
     engine: E,
@@ -342,6 +353,8 @@ impl<E: Engine> Runtime<E> {
             return Err(Code::Denied);
         }
         Ok(Self {
+            #[cfg(feature = "local-runtime")]
+            hosts: remote::Manager::default(),
             store,
             book,
             engine,
@@ -427,7 +440,8 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Api { .. }
+            Action::Host { .. }
+            | Action::Api { .. }
             | Action::Execution { .. }
             | Action::Files { .. }
             | Action::Network { .. }
@@ -435,7 +449,7 @@ impl<E: Engine> Runtime<E> {
             Action::Refresh => {
                 for r in self.book.items.clone() {
                     if r.phase != Phase::Purged {
-                        self.reconcile(r.id)?;
+                        self.reconcile_intent(r.id, self.engine.remote())?;
                     }
                 }
                 Ok(())
@@ -570,9 +584,21 @@ impl<E: Engine> Runtime<E> {
         Ok(())
     }
     fn reconcile(&mut self, id: u64) -> Result<(), Code> {
+        self.reconcile_intent(id, false)
+    }
+    fn reconcile_intent(&mut self, id: u64, inspect_only: bool) -> Result<(), Code> {
         let r = self.book.get(id)?.clone();
         let volume = self.engine.volume(&r)?;
+        // A delayed Docker create may become visible after the first observation
+        // found only its volume. Keep checking ownership before offering purge.
         if matches!(r.phase, Phase::Retained | Phase::Purging) {
+            if inspect_only
+                && r.phase == Phase::Retained
+                && r.container.is_none()
+                && self.engine.observe(&r)? == Observed::Created
+            {
+                return self.record(id, Phase::CleanupRequired);
+            }
             // Never replay a destructive workspace deletion after a crash.
             let phase = if volume {
                 Phase::Retained
@@ -635,12 +661,16 @@ impl<E: Engine> Runtime<E> {
             self.record(id, Phase::Restarted)?;
             return Err(Code::Conflict);
         }
-        if r.phase == Phase::Stopping && matches!(seen, Observed::Running(_)) {
+        // Reconnect reports what the target observed. An outstanding stop or rm
+        // needs another explicit action if the previous request did not arrive.
+        if !inspect_only && r.phase == Phase::Stopping && matches!(seen, Observed::Running(_)) {
             self.engine.stop(&r)?;
             seen = self.engine.observe(&r)?;
         }
-        if r.phase == Phase::Deleting
-            || (seen == Observed::Created && matches!(r.phase, Phase::Allocated | Phase::Starting))
+        if (r.phase == Phase::Deleting && (!inspect_only || seen == Observed::Absent))
+            || (!inspect_only
+                && seen == Observed::Created
+                && matches!(r.phase, Phase::Allocated | Phase::Starting))
         {
             if seen != Observed::Absent {
                 self.engine.remove(&r)?;

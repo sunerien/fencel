@@ -164,7 +164,7 @@ pub(super) enum Problem {
     Cancelled,
 }
 
-fn valid_host(host: &str) -> bool {
+pub(super) fn valid_host(host: &str) -> bool {
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
@@ -251,19 +251,24 @@ impl Profile {
         Ok(())
     }
 
+    pub(super) fn remote_route(&self) -> Result<(), Problem> {
+        self.validate()?;
+        if self.route() == Route::Proxy
+            && let Some((host, _)) = self.proxy()
+            && (host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| {
+                    ip.to_canonical().is_loopback() || ip.to_canonical().is_unspecified()
+                }))
+        {
+            return Err(Problem::RemoteLocalhost);
+        }
+        Ok(())
+    }
     pub(super) fn check(&self, site: Site) -> Result<(), Problem> {
         self.validate()?;
         if site == Site::Remote {
-            if self.route() == Route::Proxy
-                && let Some((host, _)) = self.proxy()
-                && (host.eq_ignore_ascii_case("localhost")
-                    || host.to_ascii_lowercase().ends_with(".localhost")
-                    || host
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.to_canonical().is_loopback()))
-            {
-                return Err(Problem::RemoteLocalhost);
-            }
+            self.remote_route()?;
             return Err(Problem::UnsupportedTarget);
         }
         if self.secret.is_some() {

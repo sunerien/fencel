@@ -1,4 +1,7 @@
 //! One inherited private channel for the local development view. No listeners.
+mod hosts;
+#[cfg(test)]
+pub(super) use hosts::exercise_hosts;
 mod keys;
 mod messages;
 #[cfg(test)]
@@ -26,6 +29,9 @@ pub(super) use terminal::{exercise_terminal, launch_code_view};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    context: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<remote::Draft>,
     version: u32,
     grant: u64,
     request: u64,
@@ -41,6 +47,8 @@ struct Request {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hosts: Option<remote::Page>,
     request: u64,
     generation: u64,
     pub(super) seq: u64,
@@ -155,6 +163,83 @@ pub(super) fn serve<E: Engine>(
         );
     }
     *last = request;
+    let selected = run.hosts.active.as_ref().map_or(&run.book, |c| &c.run.book);
+    let valid = req.context == run.hosts.id()
+        && req.generation == selected.generation
+        && req.after == selected.seq;
+    let host = if let Action::Host { op } = req.action {
+        Some(op)
+    } else {
+        None
+    };
+    let wrong_context = req.context != run.hosts.id()
+        || (run.hosts.id() != 0 && req.generation != selected.generation);
+    let stale = run.hosts.stale();
+    if host.is_some()
+        || wrong_context
+        || req.host.is_some()
+        || stale
+        || (run.hosts.id() != 0 && !remote::permitted(req.action))
+    {
+        clear_reviews(run);
+        if let Some(c) = run.hosts.active.as_mut() {
+            clear_reviews(&mut c.run)
+        }
+        let accepted = valid
+            && host.is_some()
+            && req.payload.is_none()
+            && req.message.is_none()
+            && req.draft.is_none()
+            && req.host.is_some() == matches!(host, Some(remote::Op::Review { .. }));
+        let op = if accepted {
+            host.unwrap()
+        } else {
+            remote::Op::List
+        };
+        let mut page = run.hosts.handle(&run.store, op, req.host);
+        if !accepted {
+            page.fault = Some(if stale {
+                remote::Fault::Stale
+            } else {
+                remote::Fault::Conflict
+            })
+        }
+        let book = run.hosts.active.as_ref().map_or(&run.book, |c| &c.run.book);
+        return ipc::send(
+            socket,
+            &Snapshot {
+                request,
+                generation: book.generation,
+                seq: book.seq,
+                done: true,
+                hosts: Some(page),
+                ..Default::default()
+            },
+        );
+    }
+    run.hosts.invalidate();
+    if let Some(c) = run.hosts.active.as_mut() {
+        serve_selected(socket, &mut c.run, req)
+    } else {
+        serve_selected(socket, run, req)
+    }
+}
+
+fn clear_reviews<E: Engine>(run: &mut Runtime<E>) {
+    run.review = None;
+    run.confirmation = None;
+    run.credential_review = None;
+    run.gateway_preview = None;
+    run.code.clear();
+    run.api_service.clear();
+}
+
+fn serve_selected<E: Engine>(
+    socket: &UnixDatagram,
+    run: &mut Runtime<E>,
+    req: Request,
+) -> io::Result<()> {
+    let request = req.request;
     if !matches!(
         req.action,
         Action::Execution {
@@ -271,6 +356,29 @@ pub(super) fn serve<E: Engine>(
     ipc::send(socket, &reply)
 }
 
+// Request zero is reserved for loss of the selected tunnel. Never retry a write.
+fn notify_disconnect<E: Engine>(socket: &UnixDatagram, run: &mut Runtime<E>) -> Result<(), Code> {
+    if run.hosts.disconnected() {
+        let page = run.hosts.handle(&run.store, remote::Op::List, None);
+        if let Some(c) = run.hosts.active.as_mut() {
+            clear_reviews(&mut c.run);
+            let book = &c.run.book;
+            ipc::send(
+                socket,
+                &Snapshot {
+                    generation: book.generation,
+                    seq: book.seq,
+                    done: true,
+                    hosts: Some(page),
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| Code::Unavailable)?;
+        }
+    }
+    Ok(())
+}
+
 fn controller() -> Result<(), Code> {
     let root = std::env::home_dir()
         .ok_or(Code::InvalidConfig)?
@@ -311,6 +419,7 @@ fn controller() -> Result<(), Code> {
                 Err(Code::Unavailable)
             };
         }
+        notify_disconnect(&server, &mut run)?;
         if let Err(e) = serve(&server, &mut run, grant, &mut last)
             && !matches!(
                 e.kind(),
@@ -338,6 +447,8 @@ pub(crate) fn launch() -> ExitCode {
 }
 
 pub(super) struct Client {
+    targets: hosts::State,
+    next_check: Option<Instant>,
     socket: UnixDatagram,
     pub(super) grant: u64,
     request: u64,
@@ -364,6 +475,8 @@ impl Client {
             .map_err(|_| Code::Unavailable)?;
         Ok(Self {
             socket,
+            targets: hosts::State::default(),
+            next_check: None,
             grant: 0,
             request: 0,
             state: Snapshot::default(),
@@ -408,6 +521,14 @@ impl Client {
         self.cancelled = false;
         self.request += 1;
         let req = Request {
+            context: self.targets.active,
+            host: matches!(
+                action,
+                Action::Host {
+                    op: remote::Op::Review { .. }
+                }
+            )
+            .then(|| self.targets.draft()),
             version: VERSION,
             grant: self.grant,
             request: self.request,
@@ -452,10 +573,32 @@ impl Client {
             };
             let msg: Snapshot =
                 serde_json::from_slice(&buf[..len]).map_err(|_| Code::InvalidState)?;
-            if !self.pending || msg.request != self.request || msg.seq < self.state.seq {
+            let disconnect = msg.request == 0
+                && !self.pending
+                && self.targets.active != 0
+                && msg.generation == self.state.generation
+                && msg.seq >= self.state.seq
+                && msg
+                    .hosts
+                    .as_ref()
+                    .is_some_and(|p| p.stale && p.active == self.targets.active);
+            if !disconnect && (!self.pending || msg.request != self.request) {
                 continue;
             }
-            if self.state.generation != 0 && self.state.generation != msg.generation {
+            if let Some(page) = &msg.hosts {
+                if self.targets.active != page.active {
+                    self.next = (0, network::Route::Offline, network::Egress::Offline);
+                    self.template = Template::Dev;
+                    self.hidden = false;
+                }
+                self.targets.accept(page);
+            } else if msg.seq < self.state.seq {
+                continue;
+            }
+            if msg.hosts.is_none()
+                && self.state.generation != 0
+                && self.state.generation != msg.generation
+            {
                 return Err(Code::SnapshotRequired);
             }
             self.pending = !msg.done;
@@ -476,11 +619,17 @@ impl Client {
         }
         if self.pending
             && self.clock.elapsed()
-                > Duration::from_secs(if self.transfer || self.credential_pending {
-                    180
-                } else {
-                    45
-                })
+                > Duration::from_secs(
+                    if self.transfer
+                        || self.credential_pending
+                        || self.targets.active != 0
+                        || self.state.hosts.is_some()
+                    {
+                        180
+                    } else {
+                        45
+                    },
+                )
         {
             return Err(Code::Unavailable);
         }
@@ -490,6 +639,8 @@ impl Client {
         ipc::send(
             &self.socket,
             &Request {
+                context: self.targets.active,
+                host: None,
                 version: VERSION,
                 grant: self.grant,
                 request: self.request,
@@ -504,6 +655,10 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if let Some(page) = &self.state.hosts {
+            return self.targets.panel(ui, page, self.pending);
+        }
+        let local = self.targets.active == 0;
         if let Some(page) = &self.state.api {
             return self.messages.panel(
                 ui,
@@ -602,11 +757,22 @@ impl Client {
             .items_center()
             .justify_between()
             .children(|ui| {
-                ui.text("Local sandboxes").text_size(28).font_bold();
-                if !self.pending && ui.button("Credentials").outline().clicked() {
+                ui.text(if local {
+                    "Local sandboxes"
+                } else {
+                    "SSH sandboxes"
+                })
+                .text_size(24)
+                .font_bold();
+                if !self.pending && ui.button("Hosts").outline().clicked() {
+                    action = Some(Action::Host {
+                        op: remote::Op::List,
+                    })
+                }
+                if local && !self.pending && ui.button("Credentials").outline().clicked() {
                     action = Some(keys::open(self.name));
                 }
-                if !self.pending && ui.button("Network settings").outline().clicked() {
+                if local && !self.pending && ui.button("Network settings").outline().clicked() {
                     action = Some(NetOp::load(self.next.0));
                 }
                 if !self.pending && ui.button("Refresh").outline().clicked() {
@@ -616,7 +782,7 @@ impl Client {
         ui.text("Linux ARM64   /   No direct egress   /   1 CPU   /   512 MiB   /   64 processes")
             .muted();
         if self.pending {
-            ui.text("Checking local resources…").muted();
+            ui.text("Checking resources…").muted();
         }
         if let Some(code) = self.state.error {
             ui.heading(format!("Last operation: {code:?}"));
@@ -640,7 +806,7 @@ impl Client {
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
                 ui.heading("New sandbox");
-                ui.text("Local container · 15 minutes · No desktop or browser login.")
+                ui.text("Container · 15 minutes · No desktop or browser login.")
                     .muted();
                 if !self.pending {
                     ui.row().gap(8).children(|ui| {
@@ -662,6 +828,9 @@ impl Client {
                             (Template::Dev, "Development"),
                             (Template::Assistant, "Assistant"),
                         ] {
+                            if !local && t == Template::Assistant {
+                                continue;
+                            }
                             let b = ui.button(label).small();
                             if (if self.template == t {
                                 b.primary()
@@ -759,7 +928,8 @@ impl Client {
                     .font_semibold();
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.text(format!("{id:016x}")).mono().text_sm();
-                        if !self.pending
+                        if local
+                            && !self.pending
                             && ui
                                 .button(format!("Route r{}", row.profile))
                                 .small()
@@ -903,6 +1073,20 @@ impl App for Client {
             && !self.state.rows.is_empty()
             && self.state.error.is_none()
             && self.state.confirm.is_none();
+        // Wake an idle CPUI view for controller notices without polling Docker.
+        if !self.pending
+            && self.targets.active != 0
+            && self.state.hosts.as_ref().is_none_or(|p| !p.stale)
+            && self.next_check.is_none_or(|next| Instant::now() >= next)
+        {
+            let delay = Duration::from_secs(2);
+            self.next_check = Some(Instant::now() + delay);
+            let wake = ui.waker();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                wake.wake();
+            });
+        }
         if awaiting_reply
             && !self.pending
             && (watch || self.state.execution.is_some() || self.state.api.is_some())
@@ -919,7 +1103,11 @@ impl App for Client {
             });
         }
         ui.column().fill().bg(Color::hex(0xf4f7f6)).children(|ui| {
-            header(ui, "LOCAL DEVELOPMENT");
+            if self.targets.active == 0 {
+                header(ui, "LOCAL DEVELOPMENT")
+            } else {
+                header(ui, &format!("SSH  /  {}", self.targets.alias))
+            }
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().p(28).gap(16).children(|ui| {
                     let mut action = self.content(ui);
@@ -1144,6 +1332,8 @@ fn transfer_reply<E: Engine>(
             Ok(n) => {
                 if let Ok(cancel) = serde_json::from_slice::<Request>(&buf[..n])
                     && cancel.grant == req.grant
+                    && cancel.context == req.context
+                    && cancel.host.is_none()
                     && cancel.version == VERSION
                     && cancel.request == req.request
                     && cancel.generation == req.generation
@@ -1187,6 +1377,8 @@ pub(super) fn check_cancel(run: &mut Runtime<Docker>, id: u64) {
     ipc::send(
         &client.socket,
         &Request {
+            context: 0,
+            host: None,
             version: VERSION,
             grant: 123,
             request: 1,

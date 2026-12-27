@@ -16,6 +16,11 @@ explicit offline delivery check. A separate [Claude API profile](adr/0007-claude
 enables individually approved paid messages. A distinct [Claude Code profile](adr/0008-claude-code.md)
 supports the interactive CLI. Desktop access remains disabled.
 
+The **Hosts** settings also support a [verified SSH target](adr/0009-ssh-hosts.md).
+Launch with a working local engine. Only the Development template and offline
+workloads are available over SSH. A separate model access check runs on the
+selected host. Use Local for Keychain, Claude Code and API conversations.
+
 ## Launch
 
 Use a trusted Docker CLI and local Unix socket. Review the selected paths
@@ -92,7 +97,7 @@ use the session service. Imported files never start commands automatically.
 2. Under **Credentials**, choose Studio or Scratch and **Claude Code key**.
    Store a dedicated, quota-limited API key using the native Keychain
    dialog. Skip **Review delivery**, which tests a separate offline path.
-   Subscription, browser login, OAuth callbacks and SSH are unsupported.
+   This Claude Code profile excludes subscription, browser login, OAuth callbacks and SSH.
 3. In **Network settings**, choose **Direct**, **System CA**, one attempt
    and **Claude Code**. Save the revision and choose **Use for next sandbox**.
    Select the matching workspace and **Assistant**. Create the sandbox,
@@ -204,8 +209,11 @@ resources. The credential tests need permission to create a temporary
 macOS Keychain. They do not open the user's login Keychain.
 
 ```sh
-cargo test --locked --offline -p fencel --all-features local:: -- --ignored --nocapture --test-threads=1
+cargo test --locked --offline -p fencel --all-features local:: -- --ignored --nocapture --test-threads=1 --skip local::remote::tests::live_ssh
 ```
+
+Run the [disposable SSH test](adr/0009-ssh-hosts.md#verification) separately
+with its own agent and guest.
 
 These tests drive the CPUI controls offscreen, reattach to existing compute,
 read a synthetic file through a read-only volume mount and verify egress

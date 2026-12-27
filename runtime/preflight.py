@@ -144,6 +144,13 @@ def attempt(config, context, deadline, report, path, body):
         addresses = socket.getaddrinfo(*target, type=socket.SOCK_STREAM)
     if not addresses:
         raise socket.gaierror
+    if config.get("remote"):
+        # Use only these same numeric answers for the subsequent connection.
+        for entry in addresses:
+            address = ipaddress.ip_address(entry[4][0])
+            address = getattr(address, "ipv4_mapped", None) or address
+            if address.is_loopback or address.is_unspecified:
+                return "AddressDenied"
     passed.append("Dns")
     tcp_deadline = begin("Tcp", config["connect"])
     # Share the remaining TCP budget across addresses of this hop only.
