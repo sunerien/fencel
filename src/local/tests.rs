@@ -1502,3 +1502,57 @@ print(s.makefile('rb').read().decode())"#;
         );
     }
 }
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn credential_view_never_accepts_plaintext_and_requires_review() {
+    use crate::tests::{click, visible};
+    use credentials::{Change, Impact, Op, Page, Purpose, SecretRef, Status};
+    let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(&ctx, "Credentials"));
+    let slot = SecretRef::new(Workspace::Studio, Purpose::Api);
+    let mut invalid = serde_json::to_value(Action::Credential { slot, op: Op::Show }).unwrap();
+    invalid["value"] = "synthetic-canary".into();
+    assert!(serde_json::from_value::<Action>(invalid).is_err());
+    let page = Page {
+        slot,
+        status: Status::Ready([1, 2, 3, 4]),
+        affected: vec![Impact {
+            id: 17,
+            profile: 2,
+            eligible: true,
+        }],
+        confirm: None,
+        completed: None,
+    };
+    client.state.credential = Some(Ok(page));
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(&ctx, "Review revocation"));
+    assert!(visible(&ctx, "Review delivery"));
+    assert!(!visible(&ctx, "Confirm revocation"));
+    let page = client
+        .state
+        .credential
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .ok()
+        .unwrap();
+    page.confirm = Some((89, Change::Revoke));
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(&ctx, "Confirm revocation"));
+    assert!(visible(&ctx, "Studio · 0000000000000011 · Profile r2"));
+    click(&mut ctx, &mut target, &mut client, "Confirm revocation");
+    let mut buf = [0; 4096];
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let n = server.recv(&mut buf).unwrap();
+    let frame: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+    assert_eq!(frame["action"]["op"]["token"], 89);
+    assert!(frame.get("draft").is_none());
+}

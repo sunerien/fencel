@@ -72,6 +72,26 @@ class Transfers(unittest.TestCase):
         self.assertEqual(source.read_text(), "newer")
         self.assertFalse((self.repo / "result/.hidden").exists())
 
+    def test_keychain_and_model_material_never_enter_transfer_snapshots(self):
+        for path in [
+            "Keychains/login.keychain-db",
+            "copy.keychain",
+            "login.keychain-db-wal",
+            ".credentials.json",
+        ]:
+            file = self.repo / path
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(b"synthetic-canary")
+        (self.repo / "notes").write_bytes(b"sk-ant-" + b"synthetic-canary-material")
+        self.assertTrue(all(row.get("skip") for row in self.scan(True)))
+        with self.assertRaises(t.Rejected):
+            t.open_root(str(self.repo / "Keychains"))
+
+    def test_model_credential_in_a_filename_never_reaches_the_view(self):
+        (self.repo / ("sk-ant-" + "synthetic-canary-credential")).write_text("x")
+        with self.assertRaises(t.Rejected):
+            self.scan(True)
+
     def test_links_special_files_permissions(self):
         other = self.base / "outside"
         other.write_text("canary")

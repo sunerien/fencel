@@ -45,7 +45,7 @@ pub(super) struct Grant {
     directory: File,
 }
 impl Grant {
-    fn open(path: PathBuf) -> TransferResult<Self> {
+    pub(super) fn open(path: PathBuf) -> TransferResult<Self> {
         if !path.is_absolute()
             || path == Path::new("/")
             || std::env::home_dir().is_some_and(|home| home.starts_with(&path))

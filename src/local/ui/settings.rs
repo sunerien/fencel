@@ -71,7 +71,7 @@ pub(super) struct Settings {
     saved_now: bool,
 }
 
-fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
+pub(super) fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
     let mut buf = [0; crate::control::MAX_FRAME + 1];
     match socket.recv(&mut buf) {
         Ok(n) => {
@@ -254,7 +254,7 @@ impl Problem {
     }
 }
 
-fn choice(ui: &mut Ui<'_>, text: &str, selected: bool) -> bool {
+pub(super) fn choice(ui: &mut Ui<'_>, text: &str, selected: bool) -> bool {
     button(ui, text, selected, false)
 }
 
