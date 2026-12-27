@@ -143,24 +143,40 @@ def launch(session, language):
         )
         if version.strip() != b"2.1.358 (Claude Code)":
             raise ValueError
+        supervise(session, launch_spec, server)
+
+
+def supervise(session, launch_spec, server):
+    # The supervisor owns the process group. An adapter disconnect revokes
+    # access and cancels the original job without creating another one.
+    frame = None
+    try:
         frame = control(session, "start", spec=launch_spec)
         print(json.dumps(frame, separators=(",", ":")), flush=True)
-        # The supervisor owns the process group. An adapter disconnect revokes
-        # access and cancels the original job without creating another one.
-        try:
-            while server.active():
-                ready = select.select([server, sys.stdin], [], [], 0.4)[0]
-                if sys.stdin in ready:
-                    break
-                if server in ready:
-                    server.handle_request()
-        finally:
-            for _ in range(30):
-                current = control(session, "read")
-                if current["result"]["state"] != "running":
-                    break
-                control(session, "cancel", seq=current["seq"] + 1)
-                time.sleep(0.05)
+        if "error" in frame:
+            return
+        while server.active():
+            ready = select.select([server, sys.stdin], [], [], 0.4)[0]
+            if sys.stdin in ready:
+                break
+            if server in ready:
+                server.handle_request()
+    finally:
+        # A lost reply is ambiguous. An explicit conflict belongs to another job.
+        if frame is None or "error" not in frame:
+            cancel_if_running(session)
+
+
+def cancel_if_running(session):
+    for _ in range(30):
+        current = control(session, "read")
+        if current.get("error") == "missing":
+            return
+        if "result" in current:
+            if current["result"]["state"] != "running":
+                return
+            control(session, "cancel", seq=current["seq"] + 1)
+        time.sleep(0.05)
 
 
 if __name__ == "__main__":

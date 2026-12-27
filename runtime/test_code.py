@@ -84,6 +84,28 @@ class Launch(unittest.TestCase):
             encoded, _ = signer.parse(packet)
             self.assertEqual(json.loads(encoded), request)
 
+    def test_lost_startup_acknowledgement_cancels_original_job(self):
+        running = dict(seq=0, result=dict(state="running"))
+        stopped = dict(seq=1, result=dict(state="cancelled"))
+        with (
+            patch.object(
+                guest, "control", side_effect=[running, running, running, stopped]
+            ) as control,
+            patch("builtins.print", side_effect=BrokenPipeError),
+        ):
+            with self.assertRaises(BrokenPipeError):
+                guest.supervise(12, {}, None)
+            control.assert_any_call(12, "cancel", seq=1)
+            self.assertEqual(control.call_args_list[-1].args, (12, "read"))
+
+    def test_denied_launch_does_not_cancel_an_existing_job(self):
+        with (
+            patch.object(guest, "control", return_value={"error": "conflict"}) as control,
+            patch("builtins.print"),
+        ):
+            guest.supervise(12, {}, None)
+            control.assert_called_once_with(12, "start", spec={})
+
     def test_closed_settings(self):
         with self.assertRaises(ValueError):
             guest.spec(Path("/tmp"), 1234, "temporary", {"hooks": {}})
@@ -125,7 +147,15 @@ class Signing(unittest.TestCase):
         key = b"synthetic-code-secret"
         for status, payload, expected in [
             (200, b"event: message_stop\n\n", 200),
-            (200, key, 400),
+            (
+                200,
+                b'event: content_block_delta\ndata: {"text":"event: error"}\n\nevent: message_stop\n\n',
+                200,
+            ),
+            (200, b'data: {"text":"event: message_stop"}\n\n', 400),
+            (200, b"event:error\r\ndata: {}\r\n\r\nevent: message_stop\r\n\r\n", 400),
+            (200, b"event:message_stop\r\n\r\n", 200),
+            (200, key + b"\nevent: message_stop\n\n", 400),
             (302, b"other", 302),
             (401, b"private", 401),
             (403, b"private", 403),

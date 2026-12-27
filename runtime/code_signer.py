@@ -46,14 +46,19 @@ def exchange_code(connector, key, body, beta):
             if response.headers.get_content_type() != "text/event-stream":
                 return 400, b""
             data = response.read(1024 * 1024 + 1)
-            if (
-                len(data) > 1024 * 1024
-                or key in data
-                or b"event: error" in data
-                or b"event: message_stop" not in data
-            ):
+            if len(data) > 1024 * 1024 or key in data:
                 return 400, b""
-            return 200, data
+            # Treat event names as SSE fields. Payload text may quote the protocol.
+            stopped = False
+            for line in data.splitlines():
+                if not line.startswith(b"event:"):
+                    continue
+                name = line[6:].removeprefix(b" ")
+                if name == b"error":
+                    return 400, b""
+                if name == b"message_stop":
+                    stopped = True
+            return (200, data) if stopped else (400, b"")
 
 
 def serve_code(channel, key, connector):
