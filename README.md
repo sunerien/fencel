@@ -4,7 +4,8 @@
 
 Fencel is a macOS GUI Alpha for creating and inspecting local Linux sandboxes.
 The default window simulates a workspace. The optional Docker build runs
-an offline readiness task, checks isolation and supports reviewed file copies.
+commands and interactive shells in a local Linux sandbox after isolation
+checks. It also supports reviewed file copies.
 
 ## Try the GUI
 
@@ -32,6 +33,12 @@ The guest starts with direct networking disabled. [Mac route tests](docs/adr/000
 and [approved gateway requests](docs/adr/0004-local-egress.md) can contact
 external services. The credential check below makes no network request.
 
+Choose **Terminal** on a running sandbox. Use **Run command** for a JSON
+argument array such as `["git", "status"]`, or **Open shell** for an
+interactive PTY. **Detach** leaves the process running. **Cancel process**
+terminates its tree. See [commands and recovery](docs/local-runtime.md#commands-and-terminals)
+before running code. Use trusted projects and keep secrets out of the terminal.
+
 ## Manage API keys
 
 Use **Credentials** in the local build. Choose a workspace and either
@@ -44,7 +51,8 @@ identities out of these fields.
 - **Review delivery** authorizes one offline check in the displayed sandbox.
   The controller, Keychain, Docker transport, receiving process and principals
   with equivalent access may see the key. Do not authorize delivery to
-  untrusted code. The check cannot establish provider access.
+  untrusted code. Use a fresh sandbox for delivery after command execution.
+  The check cannot establish provider access.
 - **Replace key** changes future sessions. **Review revocation** lists the
   affected sandbox and profile before local deletion. The next check needs
   a new key. Revoke old or exposed keys at the provider immediately.

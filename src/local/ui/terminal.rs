@@ -1,0 +1,700 @@
+//! A text terminal. Only deliberate user actions can send input or export text.
+use super::*;
+use execution::{Chunk, Fault, Frame, Op, Outcome, Page, Payload, Spec, State as Status};
+
+#[derive(Default)]
+struct Text(String);
+
+impl vte::Perform for Text {
+    fn print(&mut self, c: char) {
+        if !c.is_control()
+            && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200e}'|'\u{200f}')
+        {
+            self.0.push(c);
+        }
+    }
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            b'\n' => self.0.push('\n'),
+            b'\t' => self.0.push_str("    "),
+            8 if !self.0.ends_with('\n') => {
+                self.0.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stream {
+    parser: vte::Parser,
+    text: Text,
+    cursor: u64,
+    dropped: u64,
+    trimmed: bool,
+    expanded: bool,
+}
+impl Stream {
+    fn append(&mut self, chunk: &Chunk) {
+        let Ok(bytes) = chunk.bytes() else { return };
+        if chunk.offset > self.cursor {
+            self.dropped += chunk.offset - self.cursor;
+            self.parser = vte::Parser::new();
+            self.text.0.clear();
+            self.cursor = chunk.offset;
+        }
+        // Mutation acknowledgements may overlap already displayed bytes.
+        let Some(fresh) = bytes.get((self.cursor - chunk.offset) as usize..) else {
+            return;
+        };
+        self.parser.advance(&mut self.text, fresh);
+        self.cursor += fresh.len() as u64;
+        let s = &mut self.text.0;
+        if s.len() > 16384 {
+            s.drain(..s.ceil_char_boundary(s.len() - 16384));
+            self.trimmed = true;
+        }
+    }
+    fn show(&mut self, ui: &mut Ui<'_>, label: &str, total: u64) {
+        ui.row().w_fill().items_center().gap(12).children(|ui| {
+            ui.text(label).font_semibold();
+            ui.text(format!("{} / {total} bytes", self.cursor))
+                .muted()
+                .text_sm();
+            if ui
+                .button(if self.expanded { "Tail" } else { "History" })
+                .small()
+                .outline()
+                .clicked()
+            {
+                self.expanded = !self.expanded;
+            }
+            if self.dropped > 0 || self.trimmed || total > 16384 {
+                ui.text(format!("Truncated · {} skipped", self.dropped))
+                    .text_sm();
+            }
+            if ui
+                .button(format!("Copy {label}"))
+                .small()
+                .outline()
+                .clicked()
+            {
+                ui.copy_text(&self.text.0)
+            }
+        });
+        let s = &self.text.0;
+        let tail = &s[s.ceil_char_boundary(s.len().saturating_sub(720))..];
+        let start = tail.rmatch_indices('\n').nth(6).map_or(0, |(i, _)| i + 1);
+        ui.column()
+            .w_fill()
+            .bg(Color::hex(0x142e32))
+            .p(12)
+            .children(|ui| {
+                ui.text(if s.is_empty() {
+                    "…"
+                } else if self.expanded {
+                    s
+                } else {
+                    &tail[start..]
+                })
+                .mono()
+                .text_sm()
+                .text_color(Color::hex(0xe0faf3));
+            });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub id: u64,
+    pub polling: bool,
+    pub payload: Option<Payload>,
+    queued: Option<Action>,
+    session: Option<u64>,
+    out: Stream,
+    err: Stream,
+    argv: String,
+    cwd: String,
+    stdin: String,
+    input: String,
+    pty: bool,
+    long: bool,
+    warning: bool,
+}
+
+fn describe(result: Outcome) -> String {
+    match result.state {
+        Status::Exited if result.code == Some(0) => "Succeeded · exit 0".into(),
+        Status::Exited => format!("Failed · exit {}", result.code.unwrap_or_default()),
+        Status::Signalled => format!("Signal {}", result.signal.unwrap_or_default()),
+        Status::Cancelled => "Cancelled".into(),
+        Status::Missing => "Command not found".into(),
+        Status::InvalidCwd => "Invalid working directory".into(),
+        Status::Timeout => "Timed out".into(),
+        Status::Running => "Running".into(),
+        Status::Failed => "Launch failed".into(),
+    }
+}
+
+impl State {
+    pub fn failed(&mut self) {
+        *self = Self {
+            id: self.id,
+            ..Default::default()
+        };
+    }
+    pub fn accept(&mut self, page: &Page) {
+        if let Page::Session { session, frame, .. } = page {
+            if self.session != Some(*session) {
+                self.out = Stream::default();
+                self.err = Stream::default();
+                self.session = Some(*session);
+            }
+            self.out.append(&frame.out);
+            self.err.append(&frame.err);
+        } else {
+            *self = Self {
+                id: self.id,
+                argv: r#"["pwd"]"#.into(),
+                cwd: "/workspace".into(),
+                ..Default::default()
+            };
+        }
+    }
+
+    fn stage(&mut self, text: String) {
+        self.warning = text.len() > 800 || text.chars().any(char::is_control);
+        if self.warning {
+            self.input.clear()
+        } else {
+            self.input = text
+        }
+    }
+
+    fn form(&mut self, ui: &mut Ui<'_>) -> Option<Op> {
+        let mut choice = None;
+        ui.text("Direct argv · JSON array").font_semibold();
+        ui.text_input(&mut self.argv)
+            .aria_label("Arguments")
+            .max_length(1024);
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            ui.text("Directory");
+            ui.text_input(&mut self.cwd)
+                .aria_label("Directory")
+                .max_length(256);
+            if ui
+                .button(if self.long { "600 s" } else { "60 s" })
+                .outline()
+                .small()
+                .clicked()
+            {
+                self.long = !self.long
+            }
+            if ui
+                .button(if self.pty {
+                    "PTY · merged"
+                } else {
+                    "Separate streams"
+                })
+                .outline()
+                .small()
+                .clicked()
+            {
+                self.pty = !self.pty
+            }
+        });
+        if !self.pty {
+            ui.text_input(&mut self.stdin)
+                .aria_label("Standard input")
+                .placeholder("Optional stdin · closes after delivery")
+                .max_length(800);
+        }
+        ui.text("Keep secrets out of commands. Running code disables key checks here.")
+            .text_sm()
+            .muted();
+        ui.row().gap(10).children(|ui| {
+            let run = ui.button("Run command").clicked();
+            let shell = ui.button("Open shell").outline().clicked();
+            if run || shell {
+                let argv = if shell {
+                    vec!["/bin/sh".into(), "-i".into()]
+                } else {
+                    serde_json::from_str(&self.argv).unwrap_or_default()
+                };
+                let pty = self.pty || shell;
+                let spec = Spec {
+                    argv,
+                    pty,
+                    rows: 24,
+                    cols: 80,
+                    cwd: self.cwd.clone(),
+                    stdin: if pty {
+                        String::new()
+                    } else {
+                        self.stdin.clone()
+                    },
+                    timeout: if self.long { 600 } else { 60 },
+                };
+                if let Ok(session) = random()
+                    && spec.validate().is_ok()
+                {
+                    self.payload = Some(Payload::Start(spec));
+                    choice = Some(Op::Start { session });
+                } else {
+                    self.warning = true;
+                }
+            }
+        });
+        choice
+    }
+
+    fn session(&mut self, ui: &mut Ui<'_>, session: u64, pty: bool, frame: &Frame) -> Option<Op> {
+        let mut op = None;
+        let seq = frame.seq.saturating_add(1);
+        let running = frame.result.state == Status::Running;
+        ui.row().gap(12).items_center().children(|ui| {
+            ui.text(format!("{session:016x}")).mono().text_sm();
+            ui.text(describe(frame.result)).font_semibold();
+            if running && ui.button("Cancel process").small().outline().clicked() {
+                op = Some(Op::Cancel { session, seq })
+            }
+        });
+        if running && pty {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text_input(&mut self.input)
+                    .aria_label("Terminal input")
+                    .placeholder("Review text before sending")
+                    .max_length(800);
+                if ui.button("Paste").small().outline().clicked()
+                    && let Some(s) = ui.clipboard_text()
+                {
+                    self.stage(s)
+                }
+                let send = ui.button("Send").small().outline().clicked();
+                let enter = ui.button("Enter").small().clicked();
+                if send || enter {
+                    if self.input.len() + usize::from(enter) > 800
+                        || self.input.chars().any(char::is_control)
+                        || (!enter && self.input.is_empty())
+                    {
+                        self.warning = true;
+                    } else {
+                        self.warning = false;
+                        let mut s = std::mem::take(&mut self.input);
+                        if enter {
+                            s.push('\n')
+                        }
+                        self.payload = Some(Payload::Input(s));
+                        op = Some(Op::Input { session, seq });
+                    }
+                }
+            });
+            ui.row().gap(8).children(|ui| {
+                for (label, c) in [
+                    ("Ctrl-C", "\x03"),
+                    ("Ctrl-D", "\x04"),
+                    ("Tab", "\t"),
+                    ("↑", "\x1b[A"),
+                    ("↓", "\x1b[B"),
+                ] {
+                    if ui.button(label).small().outline().clicked() {
+                        self.payload = Some(Payload::Input(c.into()));
+                        op = Some(Op::Input { session, seq });
+                    }
+                }
+                for (rows, cols) in [(24, 80), (36, 120), (48, 160)] {
+                    if ui
+                        .button(format!("{cols} × {rows}"))
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        op = Some(Op::Resize {
+                            session,
+                            seq,
+                            rows,
+                            cols,
+                        })
+                    }
+                }
+            });
+        }
+        self.out
+            .show(ui, if pty { "PTY" } else { "stdout" }, frame.out.total);
+        if !pty {
+            self.err.show(ui, "stderr", frame.err.total)
+        }
+        op
+    }
+
+    pub fn panel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        page: &Result<Page, Fault>,
+        pending: bool,
+        elapsed: Duration,
+        disconnected: bool,
+    ) -> Option<Action> {
+        let mut action = None;
+        let id = self.id;
+        let exec = |op| Action::Execution { id, op };
+        ui.row().w_fill().gap(16).items_center().children(|ui| {
+            ui.heading("Terminal");
+            ui.text(format!("{id:016x}")).mono().text_sm().muted();
+            if ui.button("Sessions").outline().small().clicked() {
+                action = Some(exec(Op::List))
+            }
+            if ui.button("Detach").outline().small().clicked() {
+                action = Some(Action::Refresh)
+            }
+        });
+        if disconnected {
+            ui.text("Connection lost. Inspect sessions before sending more input.");
+            self.queued = None;
+            self.payload = None;
+            return action;
+        }
+        if pending && !self.polling {
+            ui.text("Waiting for the sandbox…");
+            return None;
+        }
+        if !pending && self.queued.is_some() {
+            return self.queued.take();
+        }
+        if self.queued.is_some() {
+            ui.text("Waiting for the current request…");
+            return None;
+        }
+        let mut op = None;
+        match page {
+            Err(fault) => {
+                ui.text(match fault {
+                    Fault::Busy => {
+                        "Buffer or session limit reached. Inspect sessions before retrying."
+                    }
+                    Fault::Conflict => "Sequence conflict. Reopen the session to check what ran.",
+                    Fault::Denied => "Check the original running sandbox and its permissions.",
+                    Fault::Missing => "Session unavailable. No command was replayed.",
+                    Fault::Unavailable => {
+                        "Service unavailable. Check sessions or recreate a legacy sandbox."
+                    }
+                    Fault::Invalid => "Invalid request or response. Nothing was retried.",
+                });
+            }
+            Ok(Page::Archive { record }) => {
+                ui.text(format!("Session {:016x}", record.session)).mono();
+                ui.text(
+                    record
+                        .result
+                        .filter(|r| r.ended.is_some())
+                        .map(describe)
+                        .unwrap_or("Final status unknown".into()),
+                );
+                ui.text(format!(
+                    "Last recorded bytes {:?} · truncated {:?} · output expired",
+                    record.totals, record.truncated
+                ));
+            }
+            Ok(Page::List(running, entries)) => {
+                if *running {
+                    op = self.form(ui);
+                } else {
+                    ui.text("Sandbox offline · only recorded outcomes are available.");
+                }
+                if !entries.is_empty() {
+                    ui.text("Recent sessions · last observed").font_semibold();
+                }
+                for &(session, pty, state) in entries {
+                    let mode = if pty { "PTY" } else { "Exec" };
+                    if ui
+                        .button(format!(
+                            "{session:016x} · {mode} · {}",
+                            state.map_or("Unknown".into(), |s| format!("{s:?}"))
+                        ))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        op = Some(Op::Read {
+                            session,
+                            out: 0,
+                            err: 0,
+                        });
+                    }
+                }
+            }
+            Ok(Page::Session {
+                session,
+                pty,
+                frame,
+            }) => {
+                op = self.session(ui, *session, *pty, frame);
+                if op.is_none()
+                    && !pending
+                    && elapsed >= Duration::from_millis(250)
+                    && (frame.result.state == Status::Running
+                        || self.out.cursor < frame.out.total
+                        || self.err.cursor < frame.err.total)
+                {
+                    op = Some(Op::Read {
+                        session: *session,
+                        out: self.out.cursor,
+                        err: self.err.cursor,
+                    });
+                }
+            }
+        }
+        if self.warning {
+            ui.text("Check argv, directory and size. Use one line of input up to 800 bytes.");
+        }
+        let choice = action.or(op.map(exec));
+        if pending {
+            self.queued = choice;
+            None
+        } else {
+            choice
+        }
+    }
+}
+#[cfg(test)]
+pub(in crate::local) fn exercise_terminal(run: &mut Runtime<Docker>) {
+    use crate::tests::{click, visible};
+    let (view, server) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 91;
+    let mut last = 0;
+    let mut ctx = cpui::Context::new(theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    client.send(Action::Refresh).unwrap();
+    for label in [
+        "Terminal",
+        "Open shell",
+        "120 × 36",
+        "Enter",
+        "Detach",
+        "Terminal",
+    ] {
+        serve(&server, run, 91, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+        if label == "Enter" {
+            client
+                .terminal
+                .stage("stty size; printf '中文'; exit 7".into())
+        }
+        if label == "Detach" {
+            assert!(client.terminal.session.is_some())
+        }
+        assert!(visible(&ctx, label), "{label}");
+        click(&mut ctx, &mut target, &mut client, label);
+    }
+    serve(&server, run, 91, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    let Some(Ok(Page::List(true, list))) = &client.state.execution else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    let (session, _, status) = list[0];
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        &format!("{session:016x} · PTY · {:?}", status.unwrap()),
+    );
+    serve(&server, run, 91, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(&ctx, "Failed · exit 7"));
+    assert!(client.terminal.out.text.0.contains("36 120"));
+    assert!(client.terminal.out.text.0.contains("中文"));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{click, visible};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn failed_poll_preserves_target_and_discards_queued_input() {
+        let (view, server) = UnixDatagram::pair().unwrap();
+        let mut client = Client::new(view).unwrap();
+        client
+            .send(Action::Execution {
+                id: 34,
+                op: Op::Read {
+                    session: 4,
+                    out: 0,
+                    err: 0,
+                },
+            })
+            .unwrap();
+        client.terminal.queued = Some(Action::Execution {
+            id: 34,
+            op: Op::Input { session: 4, seq: 1 },
+        });
+        client.terminal.payload = Some(Payload::Input("canary".into()));
+        ipc::send(
+            &server,
+            &Snapshot {
+                request: 1,
+                done: true,
+                execution: Some(Err(Fault::Unavailable)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        client.receive().unwrap();
+        assert_eq!(client.terminal.id, 34);
+        assert!(client.terminal.queued.is_none() && client.terminal.payload.is_none());
+    }
+
+    #[test]
+    fn max_streams_fit_mac_datagrams() {
+        let full = || Chunk {
+            offset: u64::MAX - 384,
+            total: u64::MAX,
+            data: STANDARD.encode([255; 384]),
+        };
+        let page = Page::Session {
+            session: u64::MAX,
+            pty: false,
+            frame: Frame {
+                seq: u64::MAX,
+                out: full(),
+                err: full(),
+                result: Outcome {
+                    state: Status::Signalled,
+                    started: u64::MAX,
+                    ended: Some(u64::MAX),
+                    signal: Some(9),
+                    code: None,
+                },
+            },
+        };
+        let msg = Snapshot {
+            request: u64::MAX,
+            seq: u64::MAX,
+            generation: u64::MAX,
+            execution: Some(Ok(page)),
+            done: true,
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&msg).unwrap().len() <= 2048);
+        let (view, server) = UnixDatagram::pair().unwrap();
+        ipc::send(&server, &msg).unwrap();
+        ipc::receive::<Snapshot>(&view).unwrap();
+    }
+
+    #[test]
+    fn split_unicode_and_clipboard_controls_stay_inert() {
+        let mut view = Stream::default();
+        for (i, byte) in "中文\x1b]52;c;SECRET\x07\x1b[31m!\u{202e}"
+            .bytes()
+            .enumerate()
+        {
+            view.append(&Chunk {
+                offset: i as u64,
+                total: i as u64 + 1,
+                data: STANDARD.encode([byte]),
+            });
+        }
+        assert_eq!(view.text.0, "中文!");
+        view.append(&Chunk {
+            offset: 20_000,
+            total: 20_003,
+            data: STANDARD.encode("new"),
+        });
+        assert_eq!(view.text.0, "new");
+        assert!(view.dropped > 0);
+    }
+
+    #[test]
+    fn terminal_input_is_staged_and_detach_does_not_cancel() {
+        let (view, server) = UnixDatagram::pair().unwrap();
+        let mut client = Client::new(view).unwrap();
+        let mut ctx = cpui::Context::new(theme());
+        let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        client.terminal.accept(&Page::List(true, vec![]));
+        client.state.execution = Some(Ok(Page::List(true, vec![])));
+        ctx.frame(&mut target, &mut client);
+        click(&mut ctx, &mut target, &mut client, "Open shell");
+        let req = ipc::receive::<Request>(&server).unwrap();
+        assert!(matches!(req.payload,Some(Payload::Start(s)) if s.pty&&s.argv==["/bin/sh","-i"]));
+        let frame = Frame {
+            result: Outcome {
+                state: Status::Running,
+                started: 1,
+                ended: None,
+                signal: None,
+                code: None,
+            },
+            seq: 4,
+            out: Chunk {
+                offset: 0,
+                total: 6,
+                data: STANDARD.encode("中文"),
+            },
+            err: Chunk::default(),
+        };
+        ipc::send(
+            &server,
+            &Snapshot {
+                request: req.request,
+                done: true,
+                execution: Some(Ok(Page::Session {
+                    session: 8,
+                    pty: true,
+                    frame,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, "Ctrl-C"));
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.label() == Some("Copy PTY"))
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        ctx.input.pointer = Some(((bounds.x0 + 5.) as f32, (bounds.y0 + 5.) as f32));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut client);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert_eq!(
+            ctx.frame(&mut target, &mut client).clipboard.as_deref(),
+            Some("中文")
+        );
+        assert_eq!(client.terminal.out.text.0, "中文");
+        client.terminal.stage("hidden\ncommand".into());
+        assert!(client.terminal.warning && client.terminal.input.is_empty());
+        client.terminal.stage("粘贴".into());
+        assert!(!client.pending);
+        click(&mut ctx, &mut target, &mut client, "Enter");
+        let req = ipc::receive::<Request>(&server).unwrap();
+        assert!(matches!(req.payload,Some(Payload::Input(s)) if s=="粘贴\n"));
+        assert!(matches!(
+            req.action,
+            Action::Execution {
+                op: Op::Input { session: 8, seq: 5 },
+                ..
+            }
+        ));
+        client.pending = false;
+        click(&mut ctx, &mut target, &mut client, "Detach");
+        assert_eq!(
+            ipc::receive::<Request>(&server).unwrap().action,
+            Action::Refresh
+        );
+    }
+}
