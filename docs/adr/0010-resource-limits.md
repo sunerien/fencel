@@ -65,14 +65,18 @@ elapsed cap are available.
    active or uncertain resources, retained workspaces and all volumes from
    deletion. It verifies the owner tuple, volume driver and options, image,
    container ID and stopped or absent state. A confirmed absence can finish
-   an interrupted removal while keeping its volume. The preview reads
+   an interrupted removal while keeping its volume. A journal-only entry
+   can retire a failed creation with no container or volume after a second
+   absence check. It issues no Docker removal. The preview reads
    metadata without starting helpers, changing the journal or stopping work.
 2. Check the host, status, sandbox IDs and container prefixes. A single-use
    60-second token refers to the controller's full plan. A switch, other
    request, revision change or restart invalidates approval. Before each
    removal the controller rechecks the engine, labels, volume creation
    evidence and exact Docker state. It records the intent, rechecks again
-   and removes only the full ID without force. Docker has no transaction
+   and removes only the full ID without force. A fresh review can capture
+   an already stopped incarnation after an unseen restart. Another restart
+   invalidates that evidence even if the container exits again. Docker has no transaction
    spanning inspection and removal. Avoid concurrent administration.
 3. Refresh after a failure. Completed removals stay recorded. A surviving
    container requires another review. The old plan never authorizes newly

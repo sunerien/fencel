@@ -75,9 +75,13 @@ pub(super) fn panel(
                 entries.len()
             ))
             .font_medium();
-            ui.text("Only stopped or absent compute with verified ownership. All workspace volumes and replies stay.");
-            ui.text("Owner label and volume verified   ·   Sandbox ID / state / container ID")
-                .muted();
+            ui.text(
+                "Only verified stopped compute or absent resources. All volumes and replies stay.",
+            );
+            ui.text(
+                "Owner labels checked for existing objects   ·   Sandbox ID / state / container ID",
+            )
+            .muted();
             for (id, phase, cid) in entries {
                 ui.text(format!("{id:016x}   /   {phase:?}   /   {cid}"))
                     .mono();

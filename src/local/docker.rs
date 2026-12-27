@@ -319,13 +319,17 @@ impl Engine for Docker {
     fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code> {
         use sha2::{Digest, Sha256};
         self.context()?;
-        let volume = self.volume_info(r)?.ok_or(Code::Denied)?;
+        let volume = self.volume_info(r)?;
         let data = self.inspect(r)?;
+        if volume.is_none() && (data.is_some() || r.container.is_some() || r.started.is_some()) {
+            return Err(Code::Denied);
+        }
         let container = if let Some(d) = &data {
+            // A restart may have completed while disconnected. Bind this review
+            // to the current stopped incarnation, including StartedAt and FinishedAt.
             let state = &d["State"];
             if state["Running"] != false
                 || !matches!(state["Status"].as_str(), Some("created" | "exited"))
-                || (r.started.is_some() && state["StartedAt"].as_str() != r.started.as_deref())
             {
                 return Err(Code::Conflict);
             }
@@ -334,11 +338,11 @@ impl Engine for Docker {
             None
         };
         let evidence = json!([
-            volume["CreatedAt"],
-            volume["Labels"],
+            volume.as_ref().map(|v| (&v["CreatedAt"], &v["Labels"])),
             data.as_ref().map(|d| &d["State"])
         ]);
         Ok(resources::Stamp {
+            has_volume: volume.is_some(),
             container,
             fingerprint: Sha256::digest(evidence.to_string()).into(),
         })

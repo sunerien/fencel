@@ -121,7 +121,8 @@ pub(super) struct Fake {
 impl Engine for Fake {
     #[cfg(feature = "local-runtime")]
     fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code> {
-        if !self.volume(r)? {
+        let has_volume = self.volume(r)?;
+        if !has_volume && (self.exists || r.container.is_some() || r.started.is_some()) {
             return Err(Code::Denied);
         }
         let container = match self.observe(r)? {
@@ -130,6 +131,7 @@ impl Engine for Fake {
             _ => return Err(Code::Conflict),
         };
         Ok(resources::Stamp {
+            has_volume,
             container,
             fingerprint: [self.starts as u8; 32],
         })
@@ -1716,4 +1718,47 @@ fn cleanup_is_read_only_until_confirmed_and_revalidates_every_candidate() {
         }
         assert!(run.engine.volume);
     }
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn failed_creation_without_a_volume_can_be_retired_without_deleting_anything() {
+    use resources::{Op, Page};
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(
+        &dir.path().join("state"),
+        Fake {
+            probe_lost: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = 47;
+    assert!(
+        run.apply(Action::Create {
+            id,
+            name: Workspace::Studio,
+            profile: 0,
+            template: Template::Dev
+        })
+        .is_err()
+    );
+    run.engine.probe_lost = false;
+    run.apply(Action::Refresh).unwrap();
+    let Page::Preview { token, entries, .. } =
+        run.resources(Op::Review { only: Some(id) }).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(
+        run.resources(Op::Confirm { token }),
+        Ok(Page::Finished {
+            removed: 1,
+            failed: 0
+        })
+    ));
+    assert_eq!(run.engine.removes, 0);
+    assert!(!run.engine.volume);
+    assert!(!run.book.get(id).unwrap().active());
 }

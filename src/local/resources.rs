@@ -48,6 +48,7 @@ pub(super) enum Page {
 // display prefix is never accepted as an authorization or removal argument.
 #[derive(PartialEq, Eq)]
 pub(super) struct Stamp {
+    pub has_volume: bool,
     pub container: Option<String>,
     pub fingerprint: [u8; 32],
 }
@@ -114,10 +115,16 @@ impl<E: Engine> Runtime<E> {
                     entries.push((
                         r.id,
                         r.phase,
-                        stamp
-                            .container
-                            .as_deref()
-                            .map_or_else(|| "absent".into(), |cid| cid.chars().take(12).collect()),
+                        stamp.container.as_deref().map_or_else(
+                            || {
+                                if stamp.has_volume {
+                                    "absent".into()
+                                } else {
+                                    "journal only".into()
+                                }
+                            },
+                            |cid| cid.chars().take(12).collect(),
+                        ),
                     ));
                     items.push(Candidate {
                         id: r.id,
@@ -182,10 +189,19 @@ impl<E: Engine> Runtime<E> {
         // A lost acknowledgement leaves a durable intent. Only inspection may
         // finish it. Retry a surviving container through a fresh review.
         self.engine.remove_matching(&r, &item.stamp, expires)?;
-        if self.engine.observe(&r)? != Observed::Absent || !self.engine.volume(&r)? {
+        if self.engine.observe(&r)? != Observed::Absent
+            || self.engine.volume(&r)? != item.stamp.has_volume
+        {
             return Err(Code::Unavailable);
         }
-        self.record(r.id, Phase::Retained)
+        self.record(
+            r.id,
+            if item.stamp.has_volume {
+                Phase::Retained
+            } else {
+                Phase::Purged
+            },
+        )
     }
 }
 
@@ -282,9 +298,27 @@ fn live_resources() {
                 .unwrap(),
             "true"
         );
+        // No controller observation while the second incarnation ran.
+        run.engine
+            .command(&["stop", "--timeout", "3", &cid])
+            .unwrap();
         run.apply(Action::Refresh).unwrap();
-        assert_eq!(run.book.get(ids[1]).unwrap().phase, Phase::Restarted);
-        run.apply(Action::Stop { id: ids[1] }).unwrap();
+        assert_eq!(run.book.get(ids[1]).unwrap().phase, Phase::Stopped);
+        let Page::Preview { token, entries, .. } = run.resources(plan).unwrap() else {
+            panic!()
+        };
+        assert_eq!(entries.len(), 1);
+        run.engine.command(&["start", &cid]).unwrap();
+        run.engine
+            .command(&["stop", "--timeout", "3", &cid])
+            .unwrap();
+        assert!(matches!(
+            run.resources(Op::Confirm { token }),
+            Ok(Page::Finished {
+                removed: 0,
+                failed: 1
+            })
+        ));
         let Page::Preview { token, entries, .. } = run.resources(plan).unwrap() else {
             panic!()
         };
