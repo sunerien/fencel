@@ -478,3 +478,14 @@ class Preflight(unittest.TestCase):
                 conn.recv = io.BytesIO(reply).read
                 with self.assertRaises(ValueError):
                     probe.exchange(conn, b"test")
+
+    def test_remote_proxy_cannot_resolve_back_to_loopback(self):
+        for addr in ("127.0.0.2", "0.0.0.0", "::", "::ffff:127.0.0.1"):
+            config = dict(self.config, remote=True, proxy=["proxy.example", 3128])
+            answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (addr, 3128))]
+            with (
+                patch.object(socket, "getaddrinfo", return_value=answer),
+                patch.object(socket, "socket") as connect,
+            ):
+                self.assertEqual(probe.run(config, bytearray())["code"], "AddressDenied")
+                connect.assert_not_called()

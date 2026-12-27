@@ -33,6 +33,7 @@ pub(super) struct Docker {
     binary: String,
     socket: String,
     engine: String,
+    pub(super) target: Option<u64>,
 }
 
 impl Resource {
@@ -72,6 +73,7 @@ impl Docker {
             binary: binary.into(),
             socket: format!("unix://{socket}"),
             engine: String::new(),
+            target: None,
         };
         d.engine = d.identity()?;
         Ok(d)
@@ -230,6 +232,9 @@ impl Docker {
 }
 
 impl Engine for Docker {
+    fn remote(&self) -> bool {
+        self.target.is_some()
+    }
     #[cfg(feature = "local-runtime")]
     fn verify_isolation(&self, r: &Resource) -> Result<(), Code> {
         // observe() already verified this exact container and its loopback-only namespace.
@@ -400,7 +405,10 @@ impl Engine for Docker {
         if self.identity()? != self.engine {
             return Err(Code::Denied);
         }
-        Ok(format!("{}#{}", self.socket, self.engine))
+        Ok(match self.target {
+            Some(id) => format!("ssh-{id:016x}#{}", self.engine),
+            None => format!("{}#{}", self.socket, self.engine),
+        })
     }
     fn volume(&self, r: &Resource) -> Result<bool, Code> {
         let name = r.volume_name();

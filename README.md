@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/sunerien/fencel/actions/workflows/ci.yml/badge.svg)](https://github.com/sunerien/fencel/actions/workflows/ci.yml) · [Local runtime](docs/local-runtime.md) · [Security](SECURITY.md)
 
-Fencel is a macOS GUI Alpha for creating and inspecting local Linux sandboxes.
+Fencel is a macOS GUI Alpha for creating and inspecting Linux sandboxes.
 The default window simulates a workspace. The optional Docker build runs
 commands and interactive shells in a local Linux sandbox after isolation
 checks. It also supports reviewed file copies.
@@ -38,6 +38,15 @@ argument array such as `["git", "status"]`, or **Open shell** for an
 interactive PTY. **Detach** leaves the process running. **Cancel process**
 terminates its tree. See [commands and recovery](docs/local-runtime.md#commands-and-terminals)
 before running code. Use trusted projects and keep secrets out of the terminal.
+
+## Use a trusted Linux host
+
+In the local build, open **Hosts** and choose **Add SSH host**. Compare
+the Ed25519 fingerprint with the server console before confirming. **Test
+host** checks the engine and pinned Development image. **Use host** selects
+the target for new work. Running tasks stay on the original machine.
+Read the [SSH setup and recovery guide](docs/adr/0009-ssh-hosts.md) first.
+Docker access can give the SSH account control of the entire host.
 
 ## Start Claude Code
 
@@ -89,7 +98,7 @@ recovery and verification.
 
 ## Development
 
-The unsigned build does not support untrusted workloads, remote hosts or
+The unsigned build does not support untrusted workloads or
 an interactive guest desktop yet. Check the
 [architecture](docs/adr/0001-local-sandbox.md) and [threat model](docs/security-v1.md)
 before changing those boundaries.

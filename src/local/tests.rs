@@ -926,7 +926,7 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
     reply(&mut ctx, &mut target, &mut client);
     assert!(visible(
         &ctx,
-        "Remote checks are unavailable. No request was sent."
+        "Use Hosts for remote checks. No request was sent."
     ));
     click(&mut ctx, &mut target, &mut client, "HTTP proxy");
     assert!(visible(&ctx, "Proxy address"));
@@ -983,7 +983,7 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
     reply(&mut ctx, &mut target, &mut client);
     assert!(visible(
         &ctx,
-        "Remote checks are unavailable. No request was sent."
+        "Use Hosts for remote checks. No request was sent."
     ));
     for button in ["Save revision", "Use for next sandbox"] {
         click(&mut ctx, &mut target, &mut client, button);
@@ -1594,4 +1594,41 @@ fn credential_view_never_accepts_plaintext_and_requires_review() {
     let frame: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
     assert_eq!(frame["action"]["op"]["token"], 89);
     assert!(frame.get("draft").is_none());
+}
+
+#[test]
+fn ssh_recovery_queries_before_any_explicit_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("remote"), Fake::default()).unwrap();
+    let id = 1;
+    run.apply(Action::Create {
+        id,
+        profile: 0,
+        name: Workspace::Studio,
+        template: Template::Dev,
+    })
+    .unwrap();
+    run.record(id, Phase::Stopping).unwrap();
+    run.engine.probe_lost = true;
+    assert_eq!(run.reconcile_intent(id, true), Err(Code::Unavailable));
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Stopping);
+    run.engine.probe_lost = false;
+    run.reconcile_intent(id, true).unwrap();
+    assert_eq!(run.engine.stops, 0);
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Running);
+    run.record(id, Phase::Stopping).unwrap();
+    run.engine.stops = 1;
+    run.reconcile_intent(id, true).unwrap();
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Stopped);
+    run.record(id, Phase::Deleting).unwrap();
+    run.reconcile_intent(id, true).unwrap();
+    assert_eq!(run.engine.removes, 0);
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Stopped);
+    run.record(id, Phase::Deleting).unwrap();
+    run.engine.exists = false;
+    run.reconcile_intent(id, true).unwrap();
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Retained);
+    assert_eq!(run.engine.starts, 1);
+    assert_eq!(run.engine.stops, 1);
+    assert_eq!(run.engine.removes, 0);
 }

@@ -81,6 +81,8 @@ pub(super) fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
                 && crate::domain::is_object(&buf[..n])
                 && serde_json::from_slice::<Request>(&buf[..n]).is_ok_and(|c| {
                     c.version == VERSION
+                        && c.context == req.context
+                        && c.host.is_none()
                         && c.grant == req.grant
                         && c.request == req.request
                         && req.generation == c.generation
@@ -221,7 +223,7 @@ impl Problem {
             Self::RemoteLocalhost => {
                 "Remote loopback belongs to the remote host. No request was sent."
             }
-            Self::UnsupportedTarget => "Remote checks are unavailable. No request was sent.",
+            Self::UnsupportedTarget => "Use Hosts for remote checks. No request was sent.",
             Self::MissingCredential => {
                 "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
             }

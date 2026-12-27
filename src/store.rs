@@ -28,6 +28,12 @@ fn unavailable(_operation: &str, _error: io::Error) -> Code {
 }
 
 impl Store {
+    #[cfg(feature = "local-runtime")]
+    pub(crate) fn target(&self, id: u64) -> Result<PathBuf, Code> {
+        self.verify_directory().map_err(|_| Code::Denied)?;
+        Ok(self.root.join(format!("host-{id:016x}")))
+    }
+
     pub fn open(root: &Path) -> Result<Self, Code> {
         let owner = rustix::process::geteuid().as_raw();
         if !root.is_absolute() {
