@@ -6,6 +6,8 @@ image to run a fixed offline readiness task. It exercises the lifecycle
 in [issue #7](https://github.com/sunerien/fencel/issues/7).
 [Reviewed file transfers](workspace-transfers.md) and
 [Mac network diagnostics](adr/0002-local-network-profiles.md) are available.
+An opt-in [API status gateway](adr/0003-status-gateway.md) lets a running
+workspace request one credential-free check through the controller.
 The optional settings panel can test a saved route without granting the guest
 network access. Desktop access, user commands, model generation and credentials
 remain disabled.
@@ -88,14 +90,14 @@ cargo clippy --workspace --locked --offline --all-features --all-targets -- -D w
 ```
 
 With the explicit environment above and the development image available,
-run the two lifecycle tests against disposable resources.
+run the lifecycle and gateway tests against disposable resources.
 
 ```sh
 cargo test --locked --offline --features local-runtime local::tests::live_ -- --ignored --nocapture
 ```
 
-One drives the CPUI controls offscreen through a private socket. The other
-reattaches, stops and removes compute, then reads a synthetic file through
-a read-only volume mount before confirming deletion. After interrupted
-tests, inspect the exact IDs and ownership labels before cleanup. Do not
-prune unrelated Docker resources.
+These tests drive the CPUI controls offscreen, reattach to existing compute,
+read a synthetic file through a read-only volume mount and verify egress
+denials on two workspaces with different policies. They use no provider keys.
+After interrupted tests, inspect the exact IDs and ownership labels before
+cleanup. Do not prune unrelated Docker resources.

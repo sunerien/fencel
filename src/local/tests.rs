@@ -113,8 +113,18 @@ struct Fake {
     foreign: bool,
     unhealthy: bool,
     probe_lost: bool,
+    #[cfg(feature = "local-runtime")]
+    gateway_down: bool,
 }
 impl Engine for Fake {
+    #[cfg(feature = "local-runtime")]
+    fn verify_gateway(&self, _: &Resource) -> Result<(), Code> {
+        if self.gateway_down {
+            Err(Code::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
     fn context(&self) -> Result<String, Code> {
         if self.offline {
             Err(Code::Unavailable)
@@ -932,4 +942,265 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
     }
     assert!(visible(&ctx, "Next check · Direct · Proxy bypass (r1)"));
     assert_eq!(run.book.profiles.len(), 1);
+}
+
+#[test]
+fn egress_requires_an_explicit_compatible_revision() {
+    use network::*;
+    let mut legacy = serde_json::to_value(Profile {
+        mode: Mode::Direct,
+        ..Profile::default()
+    })
+    .unwrap();
+    assert!(
+        legacy.get("egress").is_none(),
+        "preserve the existing journal format"
+    );
+    let direct: Profile = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(direct.egress, Egress::Offline);
+    legacy["egress"] = "allow-all".into();
+    assert!(serde_json::from_value::<Profile>(legacy).is_err());
+
+    let enabled = Profile {
+        egress: Egress::ModelsV1,
+        ..direct
+    };
+    assert_eq!(enabled.validate(), Ok(()));
+    for invalid in [
+        Profile {
+            mode: Mode::Offline,
+            ..enabled.clone()
+        },
+        Profile {
+            mode: Mode::HttpProxy,
+            endpoint: "http://proxy.invalid:80".into(),
+            ..enabled.clone()
+        },
+        Profile {
+            ca: Trust::LocalPem,
+            ..enabled.clone()
+        },
+        Profile {
+            attempts: 2,
+            ..enabled.clone()
+        },
+    ] {
+        assert_eq!(invalid.validate(), Err(Problem::InvalidProfile));
+    }
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn egress_cannot_reuse_a_revision_or_a_restarted_instance() {
+    use network::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(&path, Fake::default()).unwrap();
+    let revision = run
+        .save_profile(
+            0,
+            Profile {
+                mode: Mode::Direct,
+                egress: Egress::ModelsV1,
+                ..Profile::default()
+            },
+        )
+        .unwrap();
+    run.apply(Action::Create {
+        id: 1,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile: revision,
+    })
+    .unwrap();
+    run.apply(Action::Create {
+        id: 1,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile: 0,
+    })
+    .unwrap_err();
+    assert!(run.gateway_resource(1, revision).is_ok());
+    assert!(run.gateway_resource(1, 0).is_err());
+    assert!(run.gateway_resource(2, revision).is_err());
+    run.engine.starts += 1;
+    assert!(run.gateway_resource(1, revision).is_err());
+    run.apply(Action::Refresh).unwrap();
+    assert!(run.gateway_resource(1, revision).is_err());
+    run.engine = Fake::default();
+    run.apply(Action::Create {
+        id: 2,
+        name: Workspace::Scratch,
+        template: Template::Dev,
+        profile: 0,
+    })
+    .unwrap();
+    assert!(run.gateway_resource(2, 0).is_err());
+    assert!(run.gateway_resource(2, revision).is_err());
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn gateway_gui_requires_a_new_revision_and_an_explicit_click() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("runtime"), Fake::default()).unwrap();
+    let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.grant = 123;
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    client.send(Action::Refresh).unwrap();
+    for (button, request) in [
+        ("Network settings", true),
+        ("Direct", true),
+        ("Allow API status check", false),
+        ("Save revision", false),
+        ("Use for next sandbox", true),
+        ("Create sandbox", true),
+        ("Check API status", true),
+    ] {
+        if request {
+            serve(&server, &mut run, 123, &mut last).unwrap();
+        }
+        ctx.frame(&mut target, &mut client);
+        assert!(visible(&ctx, button), "missing {button}");
+        if button == "Create sandbox" {
+            assert!(visible(&ctx, "Gateway v1 · API status only"));
+        }
+        if button == "Check API status" {
+            assert!(visible(&ctx, "GET api.anthropic.com · No key"));
+        }
+        click(&mut ctx, &mut target, &mut client, button);
+    }
+    serve(&server, &mut run, 123, &mut last).unwrap();
+    ctx.frame(&mut target, &mut client);
+    assert!(visible(
+        &ctx,
+        "Access blocked. Check the running sandbox and its original policy."
+    ));
+    assert_eq!(run.book.items[0].profile, 1);
+    assert_eq!(run.engine.starts, 1);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn gateway_install_failure_retains_only_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(
+        &dir.path().join("state"),
+        Fake {
+            gateway_down: true,
+            ..Fake::default()
+        },
+    )
+    .unwrap();
+    let profile = run
+        .save_profile(
+            0,
+            network::Profile {
+                mode: network::Mode::Direct,
+                egress: network::Egress::ModelsV1,
+                ..network::Profile::default()
+            },
+        )
+        .unwrap();
+    let result = run.apply(Action::Create {
+        id: 7,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile,
+    });
+    assert_eq!(result, Err(Code::GatewayUnavailable));
+    assert_eq!(run.book.get(7).unwrap().phase, Phase::Retained);
+    assert_eq!((run.engine.stops, run.engine.removes), (1, 1));
+    assert!(run.engine.volume);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+#[ignore = "requires the selected local ARM64 Docker engine and development image"]
+fn live_gateway_isolates_two_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
+    let profile = run
+        .save_profile(
+            0,
+            network::Profile {
+                mode: network::Mode::Direct,
+                egress: network::Egress::ModelsV1,
+                ..network::Profile::default()
+            },
+        )
+        .unwrap();
+    let (a, b) = (random().unwrap(), random().unwrap());
+    eprintln!("disposable gateway ids {a:016x} {b:016x}");
+    let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut client = ui::Client::new(view).unwrap();
+    client.grant = random().unwrap();
+    let mut last = 0;
+    for action in [
+        Action::Refresh,
+        Action::Create {
+            id: a,
+            name: Workspace::Studio,
+            template: Template::Dev,
+            profile,
+        },
+        Action::Create {
+            id: b,
+            name: Workspace::Scratch,
+            template: Template::Dev,
+            profile: 0,
+        },
+    ] {
+        client.send(action).unwrap();
+        ui::serve(&server, &mut run, client.grant, &mut last).unwrap();
+        client.receive().unwrap();
+        assert_eq!(client.state.error, None);
+    }
+    drop(run);
+    let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
+    run.apply(Action::Refresh).unwrap();
+    assert!(run.gateway_resource(a, profile).is_ok());
+    assert_eq!(
+        run.gateway(b, profile, &mut || true).unwrap_err(),
+        network::Problem::PolicyDenied
+    );
+    assert_eq!(
+        run.gateway(b, 0, &mut || true).unwrap_err(),
+        network::Problem::PolicyDenied
+    );
+    let mut results = Vec::new();
+    for id in [a, b] {
+        let r = run.book.get(id).unwrap();
+        let cid = r.container.as_deref().unwrap();
+        results.push(run.engine.command(&[
+            "exec",
+            cid,
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../runtime/check_egress.py"),
+        ]));
+        run.apply(Action::Stop { id }).unwrap();
+        run.apply(Action::Remove { id }).unwrap();
+        let confirm = run.preview(id).unwrap();
+        run.apply(Action::Purge { id, confirm }).unwrap();
+    }
+    for result in results {
+        let events = result.unwrap();
+        assert_eq!(events.lines().count(), 9, "{events}");
+        assert!(events.lines().all(|line| line.starts_with("denied ")));
+    }
 }

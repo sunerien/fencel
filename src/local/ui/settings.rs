@@ -25,6 +25,8 @@ struct Details {
     source: String,
     environment: String,
     policy: NetworkProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gateway_id: Option<u64>,
     authentication: String,
     destination: String,
     no_proxy: Option<String>,
@@ -45,6 +47,7 @@ impl Details {
             source: "local-profile".into(),
             environment: "ignored".into(),
             policy: NetworkProfile::Offline,
+            gateway_id: None,
             authentication: "unchecked".into(),
             destination: "https://api.anthropic.com/v1/models".into(),
             no_proxy: profile.bypass.then(|| "api.anthropic.com".into()),
@@ -105,6 +108,7 @@ pub(super) fn reply<E: Engine>(
         NetOp::Load { revision } | NetOp::Save { revision, .. } | NetOp::Test { revision, .. } => {
             revision
         }
+        NetOp::Gateway { revision, .. } => revision,
         NetOp::Cancel => return Ok(()),
     };
     let Ok(saved) = run.book.profile(revision) else {
@@ -122,7 +126,11 @@ pub(super) fn reply<E: Engine>(
         saved_now: false,
     };
     if !matches!(op, NetOp::Load { .. }) {
-        let Some(draft) = req.draft.as_ref().filter(|d| d.validate().is_ok()) else {
+        let draft = match op {
+            NetOp::Gateway { .. } => req.draft.is_none().then_some(&page.saved),
+            _ => req.draft.as_ref().filter(|d| d.validate().is_ok()),
+        };
+        let Some(draft) = draft else {
             page.problem = Some(Problem::InvalidProfile);
             response.settings = Some(page);
             return ipc::send(socket, &response);
@@ -139,11 +147,27 @@ pub(super) fn reply<E: Engine>(
                 }
                 Err(err) => page.problem = Some(err),
             },
-            NetOp::Test { site, .. } => {
-                page.details = Details::new(draft, site);
+            NetOp::Test { .. } | NetOp::Gateway { .. } => {
                 let timeout = socket.read_timeout()?;
                 socket.set_read_timeout(Some(Duration::from_millis(1)))?;
-                let result = run.probe(draft, site, &mut || cancelled(socket, &req));
+                let mut cancel = || cancelled(socket, &req);
+                let result = match op {
+                    NetOp::Gateway { id, .. } => {
+                        page.details.gateway_id = Some(id);
+                        let result = run.gateway(id, revision, &mut cancel);
+                        let outcome = match &result {
+                            Ok(report) => report.code,
+                            Err(problem) => Finding::Failure(*problem),
+                        };
+                        eprintln!("Fencel gateway v1 r{revision} {outcome:?}");
+                        result
+                    }
+                    NetOp::Test { site, .. } => {
+                        page.details = Details::new(draft, site);
+                        run.probe(draft, site, &mut cancel)
+                    }
+                    _ => unreachable!(),
+                };
                 socket.set_read_timeout(timeout)?;
                 match result {
                     Ok(report) => page.report = Some(report),
@@ -175,6 +199,11 @@ impl Problem {
             Self::Unavailable => {
                 "Check the controller and Python installation, then reopen settings."
             }
+            Self::PolicyDenied => {
+                "Access blocked. Check the running sandbox and its original policy."
+            }
+            Self::AddressDenied => "DNS returned a restricted address. No connection was made.",
+            Self::RedirectDenied => "The gateway blocked a redirect. No second request was sent.",
             Self::DnsFailure => "Check the DNS resolver for the selected first hop.",
             Self::TcpFailure => "Check connectivity to the selected model endpoint.",
             Self::ProxyRefused => "Check the proxy address, port and CONNECT permission.",
@@ -268,16 +297,22 @@ fn limits(ui: &mut Ui<'_>, draft: &mut Profile) {
                 Budget::Normal => Budget::Quick,
             };
         }
-        if choice(ui, &format!("Attempts {}", draft.attempts), false) {
+        if button(
+            ui,
+            &format!("Attempts {}", draft.attempts),
+            false,
+            draft.egress == Egress::ModelsV1,
+        ) {
             draft.attempts = 3 - draft.attempts;
         }
-        if choice(
+        if button(
             ui,
             match draft.ca {
                 Trust::System => "System CA",
                 Trust::LocalPem => "network-ca.pem",
             },
             false,
+            draft.egress == Egress::ModelsV1,
         ) {
             draft.ca = match draft.ca {
                 Trust::System => Trust::LocalPem,
@@ -291,7 +326,7 @@ impl Settings {
     pub(super) fn panel(
         &mut self,
         ui: &mut Ui<'_>,
-        next: &mut (u8, Route),
+        next: &mut (u8, Route, Egress),
         drafts: &mut Drafts,
     ) -> Option<Action> {
         let mut action = self.navigation(ui);
@@ -338,7 +373,7 @@ impl Settings {
                     }
                 });
             });
-        ui.text("Mac diagnostics   /   Sandbox offline   /   Model authentication unchecked")
+        ui.text("Mac routing   /   No direct guest egress   /   Model authentication unchecked")
             .muted();
         action
     }
@@ -362,6 +397,34 @@ impl Settings {
         }
         if draft.mode != Mode::Offline {
             limits(ui, draft);
+        }
+        if draft.mode == Mode::Direct {
+            let enabled = draft.egress == Egress::ModelsV1;
+            let compatible = draft.ca == Trust::System && draft.attempts == 1;
+            if button(
+                ui,
+                if enabled {
+                    "Disable API status check"
+                } else {
+                    "Allow API status check"
+                },
+                enabled,
+                !compatible,
+            ) {
+                draft.egress = if enabled {
+                    Egress::Offline
+                } else {
+                    Egress::ModelsV1
+                };
+            }
+            let note = if draft.egress == Egress::ModelsV1 {
+                "New sandboxes only · Manual GET api.anthropic.com:443/v1/models · Status only"
+            } else if compatible {
+                "Guest access off · Saved changes never apply to existing sandboxes"
+            } else {
+                "Gateway requires System CA and one attempt. Guest access stays off."
+            };
+            ui.text(note).text_sm().muted();
         }
         if before != *draft {
             self.problem = None;
@@ -388,7 +451,7 @@ impl Settings {
         }
         ui.separator();
     }
-    fn actions(&self, ui: &mut Ui<'_>, next: &mut (u8, Route)) -> Option<Action> {
+    fn actions(&self, ui: &mut Ui<'_>, next: &mut (u8, Route, Egress)) -> Option<Action> {
         let mut action = None;
         let revision = self.revision;
         let draft = &self.draft;
@@ -418,7 +481,7 @@ impl Settings {
                     action = Some(NetOp::load(revision));
                 }
             } else if choice(ui, "Use for next sandbox", true) {
-                *next = (revision, draft.route());
+                *next = (revision, draft.route(), draft.egress);
                 action = Some(Action::Refresh);
             }
         });
@@ -429,6 +492,12 @@ impl Settings {
     fn results(&self, ui: &mut Ui<'_>) {
         let revision = self.revision;
         let draft = &self.draft;
+        if let Some(id) = self.details.gateway_id {
+            ui.text(format!(
+                "Gateway v1 · {id:016x} · r{revision} · API status only"
+            ))
+            .font_medium();
+        }
         if let Some(problem) = self.problem {
             hint(ui, problem);
         } else if let Some(report) = &self.report {

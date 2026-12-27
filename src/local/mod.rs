@@ -212,6 +212,14 @@ enum Observed {
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
     #[cfg(feature = "local-runtime")]
+    fn verify_gateway(&self, r: &Resource) -> Result<(), Code> {
+        network::verify_gateway(&mut self.gateway(r)?).map_err(|_| Code::Unavailable)
+    }
+    #[cfg(feature = "local-runtime")]
+    fn gateway(&self, _: &Resource) -> Result<std::process::Command, Code> {
+        Err(Code::Denied)
+    }
+    #[cfg(feature = "local-runtime")]
     fn transfer(&self, _: &Resource, _: bool, _: &str) -> Result<std::process::Command, Code> {
         Err(Code::Denied)
     }
@@ -492,14 +500,31 @@ impl<E: Engine> Runtime<E> {
             };
         }
         let mut seen = self.engine.observe(&r)?;
-        if seen == Observed::Unhealthy {
+        let failure = match &seen {
+            Observed::Unhealthy => Some(Code::Unavailable),
+            #[cfg(feature = "local-runtime")]
+            Observed::Running(_)
+                if r.phase == Phase::Starting
+                    && self
+                        .book
+                        .profile(r.profile)
+                        .map_err(|_| Code::InvalidState)?
+                        .egress
+                        == network::Egress::ModelsV1
+                    && self.engine.verify_gateway(&r).is_err() =>
+            {
+                Some(Code::GatewayUnavailable)
+            }
+            _ => None,
+        };
+        if let Some(error) = failure {
             self.engine.stop(&r)?;
             self.engine.remove(&r)?;
             if self.engine.observe(&r)? != Observed::Absent {
                 return Err(Code::Unavailable);
             }
             self.record(id, Phase::Retained)?;
-            return Err(Code::Unavailable);
+            return Err(error);
         }
         if let Observed::Running(started) = &seen
             && (r.phase == Phase::Deleting

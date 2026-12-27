@@ -228,6 +228,22 @@ impl Docker {
 
 impl Engine for Docker {
     #[cfg(feature = "local-runtime")]
+    fn gateway(&self, r: &Resource) -> Result<Command, Code> {
+        let cid = r.container.as_deref().ok_or(Code::Denied)?;
+        let mut cmd = self.client();
+        cmd.args([
+            "exec",
+            "-i",
+            cid,
+            "python3",
+            "-I",
+            "-B",
+            "-c",
+            network::GUEST,
+        ]);
+        Ok(cmd)
+    }
+    #[cfg(feature = "local-runtime")]
     fn transfer(&self, r: &Resource, write: bool, option: &str) -> Result<Command, Code> {
         self.context()?;
         if !self.volume(r)? || r.image != r.template.config() {

@@ -84,6 +84,11 @@ impl Dashboard {
 
 fn failure(code: Code) -> (&'static str, &'static str) {
     match code {
+        #[cfg(feature = "local-runtime")]
+        Code::GatewayUnavailable => (
+            "Gateway unavailable",
+            "Refresh the workspace and verify the local Docker engine.",
+        ),
         Code::Unavailable => (
             "Service unavailable",
             "Close any other Fencel window and retry. If disconnected, relaunch Fencel.",

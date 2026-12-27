@@ -69,7 +69,7 @@ class Preflight(unittest.TestCase):
         self.requests = []
         self.config = dict(proxy=None, ca=self.ca, connect=1, read=1, total=3, attempts=1)
 
-    def listen(self, status=None, bad_cert=False):
+    def listen(self, status=None, bad_cert=False, redirect=False):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -93,7 +93,12 @@ class Preflight(unittest.TestCase):
                 try:
                     with self.server.wrap_socket(conn, server_side=True) as tls:
                         self.requests.append(headers(tls))
-                        tls.sendall(b"HTTP/1.1 401 Unauthorized\r\nX: secret-canary\r\n\r\n")
+                        if redirect:
+                            tls.sendall(
+                                b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/private\r\n\r\n"
+                            )
+                        else:
+                            tls.sendall(b"HTTP/1.1 401 Unauthorized\r\nX: secret-canary\r\n\r\n")
                 except ssl.SSLError:
                     if not bad_cert:
                         raise
@@ -117,6 +122,81 @@ class Preflight(unittest.TestCase):
 
         self.addCleanup(finish)
         return port
+
+    def test_gateway_rejects_an_override_of_system_trust(self):
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror) as dns:
+            report = probe.run(dict(self.config, gateway=True))
+        self.assertEqual(report["code"], "PolicyDenied")
+        dns.assert_not_called()
+
+    def test_gateway_denies_mixed_answers_before_any_connection(self):
+        self.config.update(gateway=True, ca=None)
+        for host in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "192.168.0.1",
+            "172.20.1.2",
+            "100.64.0.1",
+            "169.254.169.254",
+            "192.0.0.8",
+            "192.88.99.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "2001:db8::1",
+        ]:
+            with self.subTest(host=host):
+                answers = socket.getaddrinfo("1.1.1.1", 443, type=socket.SOCK_STREAM) * 8
+                answers += socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                with (
+                    patch("socket.getaddrinfo", return_value=answers),
+                    patch("socket.socket") as sock,
+                ):
+                    report = probe.run(self.config)
+                self.assertEqual(report["code"], "AddressDenied")
+                self.assertEqual(report["failed"], "Dns")
+                self.assertNotIn(host, json.dumps(report))
+                sock.assert_not_called()
+
+    def test_gateway_pins_the_answer_and_rechecks_on_each_call(self):
+        self.config.update(gateway=True, ca=None)
+        trust = ssl.create_default_context(cadata=self.ca)
+        public = socket.getaddrinfo("1.1.1.1", 443, type=socket.SOCK_STREAM)
+        private = socket.getaddrinfo("127.0.0.1", 443, type=socket.SOCK_STREAM)
+        connect = socket.socket.connect
+        for redirect in (False, True):
+            port = self.listen(redirect=redirect)
+            destinations = []
+
+            def dial(sock, address):
+                destinations.append(address)
+                return connect(sock, ("127.0.0.1", port))
+
+            with (
+                patch("ssl.create_default_context", return_value=trust),
+                patch("socket.getaddrinfo", side_effect=[public, private]) as dns,
+                patch("socket.socket.connect", dial),
+            ):
+                first = probe.run(self.config)
+                second = probe.run(self.config)
+            self.assertEqual(first["code"], "RedirectDenied" if redirect else "Reachable")
+            self.assertEqual(second["code"], "AddressDenied")
+            self.assertEqual(dns.call_count, 2)
+            self.assertEqual(dns.call_args.args[:2], ("api.anthropic.com.", 443))
+            self.assertEqual(destinations, [("1.1.1.1", 443)])
+            self.assertEqual(self.requests[-1], probe.GET)
+            self.assertNotIn("private", json.dumps(first))
+
+    def test_gateway_refuses_proxy_and_retry_before_dns(self):
+        for options in ({"proxy": ["127.0.0.1", 1234]}, {"attempts": 2}):
+            with patch("socket.getaddrinfo") as dns:
+                report = probe.run(dict(self.config, gateway=True, ca=None, **options))
+            self.assertEqual(report["code"], "PolicyDenied")
+            dns.assert_not_called()
 
     def test_direct_ignores_environment_and_does_not_authenticate(self):
         port = self.listen()

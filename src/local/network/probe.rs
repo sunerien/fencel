@@ -99,7 +99,7 @@ impl<E: Engine> Runtime<E> {
         let (connect, read, total) = profile.budget.seconds();
         let input = serde_json::json!({
             "proxy":proxy, "ca":ca, "connect":connect,"read":read,"total":total,
-            "attempts":profile.attempts
+            "attempts":profile.attempts, "gateway":profile.egress == Egress::ModelsV1
         });
         if cancel() {
             return Err(Problem::Cancelled);

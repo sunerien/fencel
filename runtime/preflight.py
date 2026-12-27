@@ -1,5 +1,6 @@
 """One controller-owned probe. Input is a validated route, never a URL or shell command."""
 
+import ipaddress
 import json
 import re
 import signal
@@ -33,6 +34,22 @@ def expire(*_):
     raise TimeoutError
 
 
+def public_destination(answer):
+    family, kind, protocol, _, address = answer
+    if family != socket.AF_INET or kind != socket.SOCK_STREAM or protocol != socket.IPPROTO_TCP:
+        return False
+    ip = ipaddress.IPv4Address(address[0])
+    # Older system Python releases classify some special-use ranges as global.
+    return (
+        address[1] == 443
+        and ip.is_global
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and ip not in ipaddress.IPv4Network("192.0.0.0/24")
+        and ip not in ipaddress.IPv4Network("192.88.99.0/24")
+    )
+
+
 def attempt(config, context, deadline, report):
     proxy = config["proxy"]
     target = proxy or (MODEL, 443)
@@ -52,7 +69,20 @@ def attempt(config, context, deadline, report):
         return stage_deadline
 
     begin("Dns", config["connect"])
-    addresses = socket.getaddrinfo(*target, type=socket.SOCK_STREAM)
+    if config.get("gateway"):
+        # Use the absolute name once. Check the entire answer before truncating
+        # and dial only the numeric addresses in that same answer.
+        addresses = socket.getaddrinfo(
+            MODEL + ".",
+            443,
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM,
+            proto=socket.IPPROTO_TCP,
+        )
+        if not all(map(public_destination, addresses)):
+            return "AddressDenied"
+    else:
+        addresses = socket.getaddrinfo(*target, type=socket.SOCK_STREAM)
     if not addresses:
         raise socket.gaierror
     passed.append("Dns")
@@ -96,12 +126,18 @@ def attempt(config, context, deadline, report):
             passed.append("Tls")
             begin("Endpoint", config["read"], tls)
             report["status"] = exchange(tls, GET)
+            if config.get("gateway") and 300 <= report["status"] < 400:
+                return "RedirectDenied"
             passed.append("Endpoint")
             report["failed"] = None
             return "Reachable"
 
 
 def run(config):
+    if config.get("gateway") and (
+        config["proxy"] is not None or config["attempts"] != 1 or config["ca"] is not None
+    ):
+        return {"code": "PolicyDenied", "passed": [], "attempt": 0}
     deadline = time.monotonic() + config["total"]
     try:
         context = ssl.create_default_context(cadata=config["ca"])

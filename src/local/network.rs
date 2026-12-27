@@ -11,6 +11,7 @@ pub(super) enum NetOp {
     Load { revision: u8 },
     Save { revision: u8, expected: u8 },
     Test { revision: u8, site: Site },
+    Gateway { id: u64, revision: u8 },
     Cancel,
 }
 
@@ -52,10 +53,27 @@ impl Budget {
     }
 }
 
+// Version the exact capability. Older revisions never inherit new destinations.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Egress {
+    #[default]
+    Offline,
+    ModelsV1,
+}
+
+impl Egress {
+    fn offline(&self) -> bool {
+        *self == Self::Offline
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Egress::offline")]
+    pub egress: Egress,
     #[serde(serialize_with = "serialize_endpoint")]
     pub endpoint: String,
     pub secret: Option<SecretRef>,
@@ -70,6 +88,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             mode: Mode::Offline,
+            egress: Egress::Offline,
             endpoint: String::new(),
             secret: None,
             ca: Trust::System,
@@ -119,6 +138,9 @@ pub(super) enum Problem {
     TlsFailure,
     Timeout,
     ProtocolFailure,
+    PolicyDenied,
+    AddressDenied,
+    RedirectDenied,
     InvalidCa,
     Cancelled,
 }
@@ -169,6 +191,11 @@ impl Profile {
     }
 
     pub(super) fn validate(&self) -> Result<(), Problem> {
+        if self.egress == Egress::ModelsV1
+            && (self.mode != Mode::Direct || self.ca != Trust::System || self.attempts != 1)
+        {
+            return Err(Problem::InvalidProfile);
+        }
         let valid = match self.mode {
             Mode::Offline => self == &Self::default(),
             Mode::Direct => self.endpoint.is_empty() && !self.bypass && self.secret.is_none(),
@@ -254,3 +281,8 @@ impl<E: Engine> Runtime<E> {
 mod probe;
 #[cfg(feature = "local-runtime")]
 pub(super) use probe::*;
+
+#[cfg(feature = "local-runtime")]
+mod gateway;
+#[cfg(feature = "local-runtime")]
+pub(super) use gateway::{GUEST, verify_gateway};

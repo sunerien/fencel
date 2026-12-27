@@ -11,6 +11,8 @@ pub enum Code {
     InvalidState,
     Incompatible,
     Unavailable,
+    #[cfg(feature = "local-runtime")]
+    GatewayUnavailable,
     Denied,
     InvalidInput,
     Conflict,

@@ -12,6 +12,11 @@ import image
 
 
 class Contracts(unittest.TestCase):
+    def test_image_requires_the_complete_denial_matrix(self):
+        with patch.object(image, "docker", side_effect=["", "denied dns"]):
+            with self.assertRaisesRegex(ValueError, "egress"):
+                image.smoke("test", "fixture", False)
+
     def test_only_native_linux_arm64(self):
         for arch in ["linux/aarch64", "linux/arm64"]:
             image.require_native(arch)
