@@ -247,6 +247,19 @@ impl Resource {
         self.image == self.template.config()
             || self.template == Template::Assistant && self.image == LEGACY_ASSISTANT
     }
+    fn exit_phase(&self, oom: bool, success: bool) -> Phase {
+        if self.container.is_none() {
+            // Found by exact owner label, never registered as an admitted task.
+            Phase::CleanupRequired
+        } else if oom {
+            Phase::Oom
+        } else if success {
+            Phase::Stopped
+        } else {
+            Phase::Failed
+        }
+    }
+
     fn active(&self) -> bool {
         match self.phase {
             Phase::Retained | Phase::Purging | Phase::Purged => false,
@@ -802,7 +815,6 @@ impl<E: Engine> Runtime<E> {
             Observed::Absent => Phase::Missing,
             Observed::Unhealthy => return Err(Code::Unavailable),
             Observed::Created => Phase::CleanupRequired,
-            Observed::Exited { .. } if r.container.is_none() => Phase::CleanupRequired,
             Observed::Running(started) => {
                 if !volume {
                     return Err(Code::Denied);
@@ -815,9 +827,7 @@ impl<E: Engine> Runtime<E> {
                     Phase::Running
                 }
             }
-            Observed::Exited { oom: true, .. } => Phase::Oom,
-            Observed::Exited { success: false, .. } => Phase::Failed,
-            Observed::Exited { .. } => Phase::Stopped,
+            Observed::Exited { oom, success } => r.exit_phase(oom, success),
         };
         if phase != r.phase {
             self.record(id, phase)?

@@ -20,6 +20,9 @@ impl<E: Engine> Runtime<E> {
             Observed::Absent => Phase::Missing,
             _ if !volume => return Err(Code::Denied),
             Observed::Created => Phase::CleanupRequired,
+            Observed::Running(_) | Observed::Unhealthy if r.container.is_none() => {
+                return Err(Code::Conflict);
+            }
             Observed::Unhealthy => return Err(Code::Unavailable),
             Observed::Running(start) => match &r.started {
                 Some(old) if *old != start || r.phase == Phase::Restarted => Phase::Restarted,
@@ -27,9 +30,7 @@ impl<E: Engine> Runtime<E> {
                 // A live process alone is insufficient proof of admission.
                 None => Phase::Starting,
             },
-            Observed::Exited { oom: true, .. } => Phase::Oom,
-            Observed::Exited { success: false, .. } => Phase::Failed,
-            Observed::Exited { .. } => Phase::Stopped,
+            Observed::Exited { oom, success } => r.exit_phase(oom, success),
         })
     }
 

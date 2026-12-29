@@ -108,6 +108,7 @@ pub(super) struct Fake {
     starts: u32,
     stops: u32,
     ignore_stop: bool,
+    failed_exit: bool,
     removes: u32,
     offline: bool,
     #[cfg(feature = "local-runtime")]
@@ -196,7 +197,7 @@ impl Engine for Fake {
         } else if self.stops > 0 || self.oom {
             Observed::Exited {
                 oom: self.oom,
-                success: true,
+                success: !self.failed_exit,
             }
         } else if self.unhealthy {
             Observed::Unhealthy
@@ -2048,4 +2049,42 @@ fn recovery_late_compute_cannot_take_the_name_back_from_its_replacement() {
     run.record(43, Phase::Deleting).unwrap();
     assert_eq!(run.book.get(42).unwrap().phase, Phase::Running);
     assert!(!run.stalled);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn recovery_late_exit_agrees_across_refresh_inspection_and_resource_details() {
+    for (oom, failed_exit) in [(false, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = recovery_runtime(&dir.path().join("state"));
+        let r = run.book.current(42).unwrap();
+        r.container = None;
+        r.started = None;
+        run.record(42, Phase::Retained).unwrap();
+        run.engine.oom = oom;
+        run.engine.failed_exit = failed_exit;
+        run.engine.stops = 1;
+        for _ in 0..2 {
+            run.apply(Action::Refresh).unwrap();
+            assert_eq!(run.book.get(42).unwrap().phase, Phase::CleanupRequired);
+            assert_eq!(
+                run.inspect_json().unwrap()["items"][0]["observed"],
+                "cleanupRequired"
+            );
+            assert!(matches!(
+                run.resources(resources::Op::Inspect { id: 42 }),
+                Ok(resources::Page::Details {
+                    phase: Phase::CleanupRequired,
+                    sample: None,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(run.engine.removes, 0);
+        assert!(run.engine.volume);
+        run.engine.oom = false;
+        run.engine.stops = 0;
+        assert_eq!(run.apply(Action::Refresh), Err(Code::Conflict));
+        assert_eq!(run.inspect_json(), Err(Code::Conflict));
+    }
 }
