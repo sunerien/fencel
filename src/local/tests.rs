@@ -1589,6 +1589,13 @@ fn credential_view_never_accepts_plaintext_and_requires_review() {
     let mut ctx = cpui::Context::new(crate::view::theme());
     let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
     ctx.frame(&mut target, &mut client);
+    assert!(!visible(&ctx, "Credentials"));
+    let temp = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&temp.path().join("runtime"), Fake::default()).unwrap();
+    client.grant = 37;
+    client.send(Action::Refresh).unwrap();
+    ui::serve(&server, &mut run, 37, &mut 0).unwrap();
+    ctx.frame(&mut target, &mut client);
     assert!(visible(&ctx, "Credentials"));
     let slot = SecretRef::new(Workspace::Studio, Purpose::Api);
     let mut invalid = serde_json::to_value(Action::Credential { slot, op: Op::Show }).unwrap();

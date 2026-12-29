@@ -23,6 +23,12 @@ Launch with a working local engine. Only the Development template and offline
 workloads are available over SSH. A separate model access check runs on the
 selected host. Use Local for Keychain, Claude Code and API conversations.
 
+## Navigation and recovery
+
+The local build uses the [navigation walkthrough](navigation.md) for first
+launch, settings, per-sandbox tabs and read-only recovery. Use **Sandboxes**
+to return to the list and **Open** with the workspace ID to inspect one row.
+
 ## Launch
 
 Use a trusted Docker CLI and local Unix socket. Review the selected paths
