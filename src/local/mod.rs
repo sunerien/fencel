@@ -8,6 +8,8 @@ pub(crate) mod doctor;
 #[cfg(feature = "local-runtime")]
 mod execution;
 #[cfg(feature = "local-runtime")]
+pub(crate) mod inspection;
+#[cfg(feature = "local-runtime")]
 mod remote;
 #[cfg(feature = "local-runtime")]
 mod resources;
@@ -245,8 +247,29 @@ impl Resource {
         self.image == self.template.config()
             || self.template == Template::Assistant && self.image == LEGACY_ASSISTANT
     }
+    fn exit_phase(&self, oom: bool, success: bool) -> Phase {
+        if self.container.is_none() {
+            // Found by exact owner label, never registered as an admitted task.
+            Phase::CleanupRequired
+        } else if oom {
+            Phase::Oom
+        } else if success {
+            Phase::Stopped
+        } else {
+            Phase::Failed
+        }
+    }
+
     fn active(&self) -> bool {
-        !matches!(self.phase, Phase::Retained | Phase::Purging | Phase::Purged)
+        match self.phase {
+            Phase::Retained | Phase::Purging | Phase::Purged => false,
+            // A delayed allocation discovered by label can require cleanup
+            // after the display name has already been reused.
+            Phase::CleanupRequired | Phase::Deleting | Phase::Missing | Phase::Failed => {
+                self.container.is_some() || self.started.is_some()
+            }
+            _ => true,
+        }
     }
 }
 
@@ -262,6 +285,8 @@ enum Observed {
 /// Every lookup verifies the full owner tuple before returning a resource.
 /// Unavailable targets and foreign resources are never reported as absent.
 trait Engine {
+    #[cfg(feature = "local-runtime")]
+    fn endpoint_epoch(&self) -> Result<String, Code>;
     #[cfg(feature = "local-runtime")]
     fn diagnostic_engine(&self) -> Option<&Docker> {
         None
@@ -346,6 +371,8 @@ struct Runtime<E> {
     cleanup: Option<resources::Plan>,
     store: Store,
     book: Book,
+    #[cfg(feature = "local-runtime")]
+    initial_epoch: String,
     engine: E,
     confirmation: Option<(u64, u64, u64)>,
     publish: Option<Publisher>,
@@ -400,6 +427,8 @@ impl<E: Engine> Runtime<E> {
             cleanup: None,
             store,
             book,
+            #[cfg(feature = "local-runtime")]
+            initial_epoch: engine.endpoint_epoch()?,
             engine,
             confirmation: None,
             publish: None,
@@ -462,6 +491,13 @@ impl<E: Engine> Runtime<E> {
             return Err(Code::Denied);
         }
         Ok(())
+    }
+    fn retained(&self, r: &Resource) -> Result<(), Code> {
+        if self.engine.volume(r)? && self.engine.observe(r)? == Observed::Absent {
+            Ok(())
+        } else {
+            Err(Code::Conflict)
+        }
     }
     fn preview(&mut self, id: u64) -> Result<u64, Code> {
         self.check()?;
@@ -566,21 +602,39 @@ impl<E: Engine> Runtime<E> {
                 Ok(())
             }
             Action::Stop { id } => {
-                let phase = self.book.get(id)?.phase;
-                if matches!(phase, Phase::Stopped | Phase::Retained | Phase::Purged) {
-                    return Ok(());
+                let r = self.book.get(id)?;
+                match r.phase {
+                    Phase::Purged => return Ok(()),
+                    Phase::Retained => return self.retained(self.book.get(id)?),
+                    Phase::Stopped | Phase::Running | Phase::Restarted | Phase::Stopping => {}
+                    _ => return Err(Code::Conflict),
                 }
-                if !matches!(phase, Phase::Running | Phase::Restarted | Phase::Stopping) {
-                    return Err(Code::Conflict);
+                let current = self.engine.observe(r)?;
+                if !self.engine.volume(r)? {
+                    return Err(Code::Denied);
                 }
-                #[cfg(feature = "local-runtime")]
-                self.cancel_messages(id);
+                if r.phase == Phase::Stopped
+                    || !matches!(current, Observed::Running(ref s) if Some(s) == r.started.as_ref())
+                {
+                    self.reconcile_intent(id, true)?;
+                    return if self.book.get(id)?.phase == Phase::Stopped {
+                        Ok(())
+                    } else {
+                        Err(Code::Conflict)
+                    };
+                }
                 self.record(id, Phase::Stopping)?;
-                self.reconcile(id)
+                self.reconcile(id)?;
+                match self.book.get(id)?.phase {
+                    Phase::Stopped => Ok(()),
+                    Phase::Running => Err(Code::Unavailable),
+                    _ => Err(Code::Conflict),
+                }
             }
             Action::Remove { id } => {
                 match self.book.get(id)?.phase {
-                    Phase::Retained | Phase::Purged => return Ok(()),
+                    Phase::Purged => return Ok(()),
+                    Phase::Retained => return self.retained(self.book.get(id)?),
                     Phase::Stopped
                     | Phase::Failed
                     | Phase::Missing
@@ -642,12 +696,14 @@ impl<E: Engine> Runtime<E> {
         // A delayed Docker create may become visible after the first observation
         // found only its volume. Keep checking ownership before offering purge.
         if matches!(r.phase, Phase::Retained | Phase::Purging) {
-            if inspect_only
-                && r.phase == Phase::Retained
-                && r.container.is_none()
-                && self.engine.observe(&r)? == Observed::Created
-            {
-                return self.record(id, Phase::CleanupRequired);
+            if r.phase == Phase::Retained && r.container.is_none() {
+                match self.engine.observe(&r)? {
+                    Observed::Absent => {}
+                    Observed::Created | Observed::Exited { .. } => {
+                        return self.record(id, Phase::CleanupRequired);
+                    }
+                    _ => return Err(Code::Conflict),
+                }
             }
             // Never replay a destructive workspace deletion after a crash.
             let phase = if volume {
@@ -664,6 +720,10 @@ impl<E: Engine> Runtime<E> {
             };
         }
         let mut seen = self.engine.observe(&r)?;
+        if r.container.is_none() && matches!(seen, Observed::Running(_) | Observed::Unhealthy) {
+            // No durable start authorization for a late allocation.
+            return Err(Code::Conflict);
+        }
         let failure = match &seen {
             Observed::Unhealthy => Some(Code::Unavailable),
             #[cfg(feature = "local-runtime")]
@@ -714,6 +774,8 @@ impl<E: Engine> Runtime<E> {
         // Reconnect reports what the target observed. An outstanding stop or rm
         // needs another explicit action if the previous request did not arrive.
         if !inspect_only && r.phase == Phase::Stopping && matches!(seen, Observed::Running(_)) {
+            #[cfg(feature = "local-runtime")]
+            self.cancel_messages(id);
             self.engine.stop(&r)?;
             seen = self.engine.observe(&r)?;
         }
@@ -765,9 +827,7 @@ impl<E: Engine> Runtime<E> {
                     Phase::Running
                 }
             }
-            Observed::Exited { oom: true, .. } => Phase::Oom,
-            Observed::Exited { success: false, .. } => Phase::Failed,
-            Observed::Exited { .. } => Phase::Stopped,
+            Observed::Exited { oom, success } => r.exit_phase(oom, success),
         };
         if phase != r.phase {
             self.record(id, phase)?

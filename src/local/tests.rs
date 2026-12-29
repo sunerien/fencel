@@ -107,8 +107,12 @@ pub(super) struct Fake {
     exists: bool,
     starts: u32,
     stops: u32,
+    ignore_stop: bool,
+    failed_exit: bool,
     removes: u32,
     offline: bool,
+    #[cfg(feature = "local-runtime")]
+    epoch: u64,
     oom: bool,
     foreign: bool,
     unhealthy: bool,
@@ -119,6 +123,10 @@ pub(super) struct Fake {
     isolation_failed: bool,
 }
 impl Engine for Fake {
+    #[cfg(feature = "local-runtime")]
+    fn endpoint_epoch(&self) -> Result<String, Code> {
+        Ok(self.epoch.to_string())
+    }
     #[cfg(feature = "local-runtime")]
     fn evidence(&self, r: &Resource) -> Result<resources::Stamp, Code> {
         let has_volume = self.volume(r)?;
@@ -189,7 +197,7 @@ impl Engine for Fake {
         } else if self.stops > 0 || self.oom {
             Observed::Exited {
                 oom: self.oom,
-                success: true,
+                success: !self.failed_exit,
             }
         } else if self.unhealthy {
             Observed::Unhealthy
@@ -201,8 +209,16 @@ impl Engine for Fake {
         self.starts += 1;
         Ok(())
     }
-    fn stop(&mut self, _: &Resource) -> Result<(), Code> {
-        self.stops += 1;
+    fn stop(&mut self, r: &Resource) -> Result<(), Code> {
+        if r.started
+            .as_ref()
+            .is_some_and(|s| s != &self.starts.to_string())
+        {
+            return Err(Code::Conflict);
+        }
+        if !self.ignore_stop {
+            self.stops += 1;
+        }
         Ok(())
     }
     fn remove(&mut self, _: &Resource) -> Result<(), Code> {
@@ -1852,4 +1868,223 @@ fn doctor_gui_reviews_a_fixed_report_before_local_export() {
     assert!(visible(&ctx, "Report saved"));
     assert!(!path.join("events-v1.json").exists());
     assert_eq!(run.book.seq, 0);
+}
+
+fn recovery_runtime(path: &Path) -> Runtime<Fake> {
+    let mut run = Runtime::open(path, Fake::default()).unwrap();
+    run.apply(Action::Create {
+        id: 42,
+        name: Workspace::Studio,
+        profile: 0,
+        template: Template::Dev,
+    })
+    .unwrap();
+    run
+}
+
+#[test]
+fn recovery_stop_checks_the_current_incarnation_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = recovery_runtime(&dir.path().join("state"));
+    let stop = Action::Stop { id: 42 };
+    run.apply(stop).unwrap();
+    run.engine.stops = 0;
+    run.engine.starts += 1;
+    assert_eq!(run.apply(stop), Err(Code::Conflict));
+    assert_eq!(run.engine.stops, 0);
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Restarted);
+    run.engine.starts += 1;
+    assert_eq!(run.apply(stop), Err(Code::Conflict));
+    assert_eq!(run.engine.stops, 0);
+    run.engine.ignore_stop = true;
+    assert_eq!(run.apply(stop), Err(Code::Unavailable));
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Running);
+    run.engine.ignore_stop = false;
+    run.engine.oom = true;
+    assert_eq!(run.apply(stop), Err(Code::Conflict));
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Oom);
+    assert_eq!(run.engine.stops, 0);
+}
+
+#[test]
+fn recovery_finds_a_late_create_on_a_local_volume_without_deleting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = recovery_runtime(&path);
+    let r = run.book.current(42).unwrap();
+    r.container = None;
+    r.started = None;
+    run.record(42, Phase::Allocated).unwrap();
+    drop(run);
+    let mut run = Runtime::open(
+        &path,
+        Fake {
+            volume: true,
+            ..Fake::default()
+        },
+    )
+    .unwrap();
+    run.apply(Action::Refresh).unwrap();
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Retained);
+    run.engine.exists = true;
+    run.apply(Action::Refresh).unwrap();
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::CleanupRequired);
+    assert_eq!(run.engine.removes, 0);
+    assert_eq!(run.preview(42), Err(Code::Denied));
+    assert!(run.engine.volume);
+}
+
+#[test]
+fn recovery_inspection_never_tears_down_a_different_unhealthy_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = recovery_runtime(&dir.path().join("state"));
+    run.engine.unhealthy = true;
+    run.engine.starts += 1;
+    assert_eq!(run.reconcile_intent(42, true), Err(Code::Conflict));
+    assert_eq!((run.engine.stops, run.engine.removes), (0, 0));
+}
+
+#[test]
+fn recovery_restores_only_metadata_and_rechecks_the_actual_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = recovery_runtime(&path);
+    let backup = std::fs::read(path.join(FILE)).unwrap();
+    run.apply(Action::Stop { id: 42 }).unwrap();
+    let engine = std::mem::take(&mut run.engine);
+    drop(run);
+    let mut newer: serde_json::Value = serde_json::from_slice(&backup).unwrap();
+    newer["version"] = (VERSION + 1).into();
+    std::fs::write(path.join(FILE), newer.to_string()).unwrap();
+    assert!(matches!(
+        Runtime::open(&path, Fake::default()),
+        Err(Code::Incompatible)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(path.join(FILE)).unwrap(),
+        newer.to_string()
+    );
+    std::fs::write(path.join(FILE), backup).unwrap();
+    let mut run = Runtime::open(&path, engine).unwrap();
+    run.apply(Action::Refresh).unwrap();
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Stopped);
+    assert!(run.engine.volume);
+    assert_eq!(
+        (run.engine.starts, run.engine.stops, run.engine.removes),
+        (1, 1, 0)
+    );
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn recovery_script_observes_without_resuming_or_exposing_private_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = recovery_runtime(&dir.path().join("state"));
+    run.record(42, Phase::Stopping).unwrap();
+    let before = run.book.seq;
+    let value = run.inspect_json().unwrap();
+    assert_eq!(value["schema"], 1);
+    assert_eq!(value["items"][0]["recorded"], "stopping");
+    assert_eq!(value["items"][0]["observed"], "running");
+    assert_eq!(value["items"][0]["operationId"], before);
+    assert_eq!(value["items"][0]["id"], "000000000000002a");
+    assert!(
+        !value
+            .to_string()
+            .contains(&run.book.get(42).unwrap().nonce.to_string())
+    );
+    assert!(!value.to_string().contains("test"));
+    run.engine.offline = true;
+    assert_eq!(run.inspect_json(), Err(Code::Unavailable));
+    run.engine.offline = false;
+    run.engine.epoch += 1;
+    let replaced = run.inspect_json().unwrap();
+    assert_ne!(value["endpointEpoch"], replaced["endpointEpoch"]);
+    assert!(run.endpoint_changed());
+    assert_eq!(replaced["items"][0]["observed"], "running");
+    run.engine.starts += 1;
+    assert_eq!(
+        run.inspect_json().unwrap()["items"][0]["observed"],
+        "restarted"
+    );
+    run.engine.oom = true;
+    assert_eq!(run.inspect_json().unwrap()["items"][0]["observed"], "oom");
+    run.engine.exists = false;
+    assert_eq!(
+        run.inspect_json().unwrap()["items"][0]["observed"],
+        "missing"
+    );
+    run.engine.foreign = true;
+    assert_eq!(run.inspect_json(), Err(Code::Denied));
+    assert_eq!(run.book.seq, before);
+    assert_eq!(run.engine.stops, 0);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn recovery_details_must_not_display_a_previous_observation_as_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = recovery_runtime(&dir.path().join("state"));
+    run.apply(Action::Stop { id: 42 }).unwrap();
+    run.engine.exists = false;
+    assert!(matches!(
+        run.resources(resources::Op::Inspect { id: 42 }),
+        Err(Code::SnapshotRequired)
+    ));
+}
+
+#[test]
+fn recovery_late_compute_cannot_take_the_name_back_from_its_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = recovery_runtime(&dir.path().join("state"));
+    let mut late = run.book.get(42).unwrap().clone();
+    late.id = 43;
+    late.container = None;
+    late.started = None;
+    late.phase = Phase::Retained;
+    run.book.items.push(late);
+    run.engine.starts = 0;
+    run.reconcile_intent(43, false).unwrap();
+    assert_eq!(run.book.get(43).unwrap().phase, Phase::CleanupRequired);
+    run.record(43, Phase::Deleting).unwrap();
+    assert_eq!(run.book.get(42).unwrap().phase, Phase::Running);
+    assert!(!run.stalled);
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn recovery_late_exit_agrees_across_refresh_inspection_and_resource_details() {
+    for (oom, failed_exit) in [(false, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = recovery_runtime(&dir.path().join("state"));
+        let r = run.book.current(42).unwrap();
+        r.container = None;
+        r.started = None;
+        run.record(42, Phase::Retained).unwrap();
+        run.engine.oom = oom;
+        run.engine.failed_exit = failed_exit;
+        run.engine.stops = 1;
+        for _ in 0..2 {
+            run.apply(Action::Refresh).unwrap();
+            assert_eq!(run.book.get(42).unwrap().phase, Phase::CleanupRequired);
+            assert_eq!(
+                run.inspect_json().unwrap()["items"][0]["observed"],
+                "cleanupRequired"
+            );
+            assert!(matches!(
+                run.resources(resources::Op::Inspect { id: 42 }),
+                Ok(resources::Page::Details {
+                    phase: Phase::CleanupRequired,
+                    sample: None,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(run.engine.removes, 0);
+        assert!(run.engine.volume);
+        run.engine.oom = false;
+        run.engine.stops = 0;
+        assert_eq!(run.apply(Action::Refresh), Err(Code::Conflict));
+        assert_eq!(run.inspect_json(), Err(Code::Conflict));
+    }
 }

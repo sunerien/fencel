@@ -46,7 +46,7 @@ jobs:
 
   prototype:
     name: CPUI prototype (macOS)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     env:
       CARGO_INCREMENTAL: "0"
@@ -65,7 +65,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target/debug
-          key: cargo-v1-macos-15-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'prototype/Cargo.toml', '.cargo/**') }}
+          key: cargo-v1-macos-26-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'prototype/Cargo.toml', '.cargo/**') }}
       - name: Check ADR fixtures without Docker
         run: python3 -I -B experiments/adr-0001/run.py
       - name: Test the workspace including local transfers without Docker

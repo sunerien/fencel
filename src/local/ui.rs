@@ -50,6 +50,8 @@ struct Request {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(rename = "x", default, skip_serializing_if = "std::ops::Not::not")]
+    endpoint_changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<Result<doctor::Page, Code>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,15 +80,22 @@ pub(super) struct Snapshot {
 // within the macOS local datagram budget even with 12 revision references.
 #[derive(Clone, Serialize, Deserialize)]
 struct Activity {
+    #[serde(rename = "s")]
     seq: u64,
+    #[serde(rename = "o")]
+    operation: u64,
     id: u64,
+    #[serde(rename = "p")]
     phase: Phase,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Row {
     id: u64,
+    #[serde(rename = "n")]
     name: Workspace,
+    #[serde(rename = "t")]
     template: Template,
+    #[serde(rename = "p")]
     pub(super) phase: Phase,
     #[serde(rename = "r")]
     profile: u8,
@@ -134,6 +143,7 @@ impl Snapshot {
                 .take(5)
                 .map(|event| Activity {
                     seq: event.seq,
+                    operation: event.operation,
                     id: event.id,
                     phase: event.phase,
                 })
@@ -276,6 +286,14 @@ fn clear_reviews<E: Engine>(run: &mut Runtime<E>) {
     run.api_service.clear();
 }
 
+fn progress(socket: &UnixDatagram, request: u64) -> io::Result<Publisher> {
+    let sender = socket.try_clone()?;
+    Ok(Box::new(move |book| {
+        // A detached view cannot cancel an accepted operation.
+        let _ = ipc::send(&sender, &Snapshot::at(book, request));
+    }))
+}
+
 fn serve_selected<E: Engine>(
     socket: &UnixDatagram,
     run: &mut Runtime<E>,
@@ -293,7 +311,12 @@ fn serve_selected<E: Engine>(
             && req.draft.is_none()
         {
             run.cleanup = plan;
-            run.resources(op)
+            if matches!(op, resources::Op::Confirm { .. }) {
+                run.publish = Some(progress(socket, request)?);
+            }
+            let page = run.resources(op);
+            run.publish = None;
+            page
         } else {
             Err(Code::Denied)
         };
@@ -434,11 +457,7 @@ fn serve_selected<E: Engine>(
     {
         return transfer_reply(socket, run, req, op);
     }
-    let progress = socket.try_clone()?;
-    run.publish = Some(Box::new(move |book| {
-        // A detached view cannot cancel an accepted operation.
-        let _ = ipc::send(&progress, &Snapshot::at(book, request));
-    }));
+    run.publish = Some(progress(socket, request)?);
     let result = if matches!(req.action, Action::Remove { .. }) {
         // Raw rm is an internal recovery operation. The view must supply a reviewed plan.
         Err(Code::Denied)
@@ -469,6 +488,7 @@ fn serve_selected<E: Engine>(
     }
     let mut reply = Snapshot::at(&run.book, request);
     reply.done = true;
+    reply.endpoint_changed = run.endpoint_changed();
     reply.error = result.err();
     reply.confirm = run.confirmation.map(|(id, token, _)| (id, token));
     ipc::send(socket, &reply)
@@ -949,6 +969,9 @@ impl Client {
         if self.pending {
             ui.text("Checking resources…").muted();
         }
+        if self.state.endpoint_changed {
+            ui.text("Docker endpoint changed since launch. The daemon or socket forwarder may have restarted.");
+        }
         if let Some(code) = self.state.error {
             ui.heading(format!("Last operation: {code:?}"));
             let hint = match code {
@@ -1228,9 +1251,12 @@ impl Client {
         });
         ui.heading("Recent activity");
         for e in &self.state.events {
-            ui.text(format!("{:02}   {:016x}   {:?}", e.seq, e.id, e.phase))
-                .mono()
-                .text_sm();
+            ui.text(format!(
+                "{:02}   op {}   {:016x}   {:?}",
+                e.seq, e.operation, e.id, e.phase
+            ))
+            .mono()
+            .text_sm();
         }
         action
     }
@@ -1647,7 +1673,16 @@ fn network_full_dashboard_fits_a_local_datagram() {
                 gateway: network::Egress::ModelsV1,
             })
             .collect(),
-        events: vec![Activity { seq: id, id, phase }; 5],
+        endpoint_changed: true,
+        events: vec![
+            Activity {
+                seq: id,
+                operation: id,
+                id,
+                phase
+            };
+            5
+        ],
         confirm: Some((id, id)),
         error: Some(Code::SnapshotRequired),
         ..Default::default()
@@ -1657,4 +1692,57 @@ fn network_full_dashboard_fits_a_local_datagram() {
     let (a, b) = UnixDatagram::pair().unwrap();
     ipc::send(&a, &msg).unwrap();
     ipc::receive::<Snapshot>(&b).unwrap();
+}
+
+#[test]
+fn recovery_cleanup_publishes_ordered_progress_before_the_result() {
+    use super::tests::Fake;
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let id = 32;
+    run.apply(Action::Create {
+        id,
+        name: Workspace::Scratch,
+        template: Template::Dev,
+        profile: 0,
+    })
+    .unwrap();
+    run.apply(Action::Stop { id }).unwrap();
+    let resources::Page::Preview { token, .. } = run
+        .resources(resources::Op::Review { only: Some(id) })
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (server, view) = UnixDatagram::pair().unwrap();
+    let mut client = Client::new(view).unwrap();
+    client.state = Snapshot::at(&run.book, 0);
+    client
+        .send(Action::Resources {
+            op: resources::Op::Confirm { token },
+        })
+        .unwrap();
+    serve(&server, &mut run, 0, &mut 0).unwrap();
+    let mut next = client.state.seq + 1;
+    for phase in [Phase::Deleting, Phase::Retained] {
+        let progress: Snapshot = ipc::receive(&client.socket).unwrap();
+        assert!(!progress.done);
+        assert_eq!(progress.seq, next);
+        assert_eq!(progress.events[0].id, id);
+        assert_eq!(progress.events[0].operation, client.state.seq + 1);
+        assert_eq!(progress.events[0].phase, phase);
+        assert_eq!(progress.rows[0].phase, phase);
+        next += 1;
+    }
+    let reply: Snapshot = ipc::receive(&client.socket).unwrap();
+    assert!(reply.done);
+    assert_eq!(reply.seq, next - 1);
+    assert!(matches!(
+        reply.resources,
+        Some(Ok(resources::Page::Finished {
+            removed: 1,
+            failed: 0
+        }))
+    ));
+    assert!(run.publish.is_none());
 }
