@@ -39,7 +39,12 @@ impl<E: Engine> Runtime<E> {
         let epoch = self.engine.endpoint_epoch()?;
         let mut items = Vec::new();
         for r in self.book.items.iter().filter(|r| r.phase != Phase::Purged) {
+            let profile = self
+                .book
+                .profile(r.profile)
+                .map_err(|_| Code::InvalidState)?;
             items.push(json!({
+                "network":profile.summary(),
                 "id": format!("{:016x}",r.id), "name":r.name, "template":r.template,
                 "revision":r.profile, "created":r.created, "operationId":r.operation,
                 "recorded":r.phase, "observed":self.observe_phase(r)?,

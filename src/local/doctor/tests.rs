@@ -330,3 +330,23 @@ fn oversized_and_expired_reviews_never_publish_or_retry() {
     assert!(service.page(Op::Export { token }, Some(&store)).is_err());
     assert!(!path.join(BUNDLE).exists());
 }
+
+#[test]
+fn network_proxy_key_check_cannot_send_credentials_or_claim_failure() {
+    let mut c = Checks::default();
+    let p = network::Profile {
+        mode: network::Mode::HttpProxy,
+        endpoint: "https://proxy.test:443".into(),
+        secret: Some(network::SecretRef::Proxy),
+        ..Default::default()
+    };
+    c.passive(&p, false);
+    assert!(
+        c.0.iter()
+            .any(|r| r.code == Finding::CredentialReference && r.status == Status::Skipped)
+    );
+    assert!(
+        c.0.iter()
+            .all(|r| r.code != Finding::ModelAuth || r.status == Status::Skipped)
+    );
+}

@@ -5,7 +5,9 @@ uses an explicitly selected Linux ARM64 Docker Engine and a verified local
 image to start an offline session service. It exercises the lifecycle
 in [issue #7](https://github.com/sunerien/fencel/issues/7).
 [Reviewed file transfers](workspace-transfers.md) and
-[Mac network diagnostics](adr/0002-local-network-profiles.md) are available.
+[Mac network diagnostics](adr/0013-network-preflight.md) support direct,
+offline, HTTP and HTTPS proxy checks. Use **Network settings** for a
+revision-specific HTTPS proxy key. The native dialog confirms each use.
 An opt-in [API status gateway](adr/0003-status-gateway.md) lets a running
 workspace request one credential-free check through the controller.
 A separate [HTTPS GET policy](adr/0004-local-egress.md) allows a single

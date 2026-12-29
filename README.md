@@ -33,7 +33,7 @@ Open [Diagnostics](docs/adr/0011-diagnostics.md) to check Docker, inspect
 recent session outcomes and preview a private JSON report. The default
 check sends no provider request.
 
-The guest starts with direct networking disabled. [Mac route tests](docs/adr/0002-local-network-profiles.md)
+The guest starts with direct networking disabled. [Mac route tests](docs/adr/0013-network-preflight.md)
 and [approved gateway requests](docs/adr/0004-local-egress.md) can contact
 external services. The credential check below makes no network request.
 

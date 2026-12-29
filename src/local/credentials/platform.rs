@@ -1,15 +1,22 @@
-//! Restrict all operations to one Keychain and one service. Never search the keychain list.
+//! Restrict all operations to one Keychain and fixed service names. Never search the keychain list.
 use super::*;
 use security_framework::os::macos::keychain::SecKeychain;
 
 const SERVICE: &str = "dev.fencel.local.anthropic.v1";
+fn service(account: &str) -> &'static str {
+    if account.starts_with("proxy-v1.") {
+        "dev.fencel.local.proxy.v1"
+    } else {
+        SERVICE
+    }
+}
 const ITEM_NOT_FOUND: i32 = -25300;
 
 pub(super) struct Keychain(pub(super) SecKeychain);
 
 impl Vault for Keychain {
     fn read(&self, account: &str) -> ResultOf<Option<Key>> {
-        match self.0.find_generic_password(SERVICE, account) {
+        match self.0.find_generic_password(service(account), account) {
             Ok((value, _)) => Ok(Some(Zeroizing::new(value.as_ref().to_vec()))),
             Err(e) if e.code() == ITEM_NOT_FOUND => Ok(None),
             Err(_) => Err(Fault::Locked),
@@ -20,12 +27,12 @@ impl Vault for Keychain {
         if replace {
             let (_, mut item) = self
                 .0
-                .find_generic_password(SERVICE, account)
+                .find_generic_password(service(account), account)
                 .map_err(|_| Fault::Locked)?;
             item.set_password(value).map_err(|_| Fault::Locked)
         } else {
             self.0
-                .add_generic_password(SERVICE, account, value)
+                .add_generic_password(service(account), account, value)
                 .map_err(|_| Fault::Locked)
         }
     }
@@ -33,7 +40,7 @@ impl Vault for Keychain {
     fn delete(&self, account: &str) -> ResultOf<()> {
         let (_, item) = self
             .0
-            .find_generic_password(SERVICE, account)
+            .find_generic_password(service(account), account)
             .map_err(|_| Fault::Locked)?;
         item.delete();
         // The platform wrapper discards the deletion return code.
@@ -63,20 +70,12 @@ pub(in crate::local) fn system() -> ResultOf<impl Vault> {
 // The secure field lives in the controller. Neither the desktop view nor a helper
 // process receives the user's text. Cancel is always the default button.
 pub(in crate::local) fn prompt(slot: SecretRef, change: Change) -> ResultOf<Option<Key>> {
-    autoreleasepool(|_| {
-        let mtm = MainThreadMarker::new().ok_or(Fault::Unavailable)?;
-        let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let alert = NSAlert::new(mtm);
-        let role = match slot.purpose() {
-            Purpose::Api => "Independent API",
-            Purpose::Code => "Claude Code API key",
-        };
-        alert.setMessageText(&NSString::from_str(&format!(
-            "Fencel · {:?} · {role}",
-            slot.workspace()
-        )));
-        let (button, detail) = match change {
+    let role = match slot.purpose() {
+        Purpose::Api => "Independent API",
+        Purpose::Code => "Claude Code API key",
+    };
+    let title = format!("Fencel · {:?} · {role}", slot.workspace());
+    let (button, detail) = match change {
             Change::Add => (
                 "Save in Keychain",
                 "Enter a dedicated, quota-limited API key. Never enter a subscription login, proxy password or SSH identity.".into(),
@@ -94,10 +93,30 @@ pub(in crate::local) fn prompt(slot: SecretRef, change: Change) -> ResultOf<Opti
                 format!("Deliver the key to the offline check in {id:016x}? Processes with equivalent access may read it. No model request."),
             ),
         };
-        alert.setInformativeText(&NSString::from_str(&detail));
+    dialog(
+        &title,
+        button,
+        &detail,
+        matches!(change, Change::Add | Change::Replace),
+    )
+}
+
+pub(super) fn dialog(
+    title: &str,
+    button: &str,
+    detail: &str,
+    secure_entry: bool,
+) -> ResultOf<Option<Key>> {
+    autoreleasepool(|_| {
+        let mtm = MainThreadMarker::new().ok_or(Fault::Unavailable)?;
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(detail));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
         alert.addButtonWithTitle(&NSString::from_str(button));
-        let field = matches!(change, Change::Add | Change::Replace).then(|| {
+        let field = secure_entry.then(|| {
             let field = NSSecureTextField::initWithFrame(
                 NSSecureTextField::alloc(mtm),
                 NSRect::new(NSPoint::new(0., 0.), NSSize::new(340., 26.)),
@@ -128,7 +147,7 @@ impl Keychain {
         match ItemSearchOptions::new()
             .keychains(std::slice::from_ref(&self.0))
             .class(ItemClass::generic_password())
-            .service(SERVICE)
+            .service(service(account))
             .account(account)
             .load_refs(true)
             .search()

@@ -1,5 +1,6 @@
 """One controller-owned probe. Input is a validated route, never a URL or shell command."""
 
+import base64
 import http.client
 import ipaddress
 import json
@@ -108,7 +109,76 @@ def fetch(tls, host, path, report, body):
     return "Reachable"
 
 
-def attempt(config, context, deadline, report, path, body, marks):
+class Tunnel:
+    """Drive the model TLS session over an already verified HTTPS proxy."""
+
+    def __init__(self, outer, context):
+        self.outer = outer
+        self.incoming = ssl.MemoryBIO()
+        self.outgoing = ssl.MemoryBIO()
+        self.tls = context.wrap_bio(self.incoming, self.outgoing, server_hostname=MODEL)
+        self.drive(self.tls.do_handshake)
+
+    def drive(self, operation, *args):
+        while True:
+            try:
+                result = operation(*args)
+            except ssl.SSLWantReadError:
+                self.flush()
+                data = self.outer.recv(16384)
+                if not data:
+                    raise ValueError
+                self.incoming.write(data)
+            else:
+                self.flush()
+                return result
+
+    def flush(self):
+        if self.outgoing.pending:
+            self.outer.sendall(self.outgoing.read())
+
+    def sendall(self, data):
+        while data:
+            sent = self.drive(self.tls.write, data)
+            if not sent:
+                raise ValueError
+            data = data[sent:]
+
+    def recv(self, length):
+        return self.drive(self.tls.read, length)
+
+    def settimeout(self, seconds):
+        self.outer.settimeout(seconds)
+
+
+def authenticate_proxy(config, context, conn, begin, report, credential):
+    begin("ProxyTls", config["connect"], conn)
+    trust = ssl.create_default_context()
+    trust.minimum_version = ssl.TLSVersion.TLSv1_2
+    with trust.wrap_socket(conn, server_hostname=config["proxy"][0]) as outer:
+        passed = report["passed"]
+        passed.append("ProxyTls")
+        begin("Connect", config["read"], outer)
+        request = CONNECT
+        if credential:
+            # Proxy credentials belong exclusively to the outer CONNECT.
+            token = base64.b64encode(credential)
+            request = CONNECT[:-2] + b"Proxy-Authorization: Basic " + token + b"\r\n\r\n"
+        status = exchange(outer, request)
+        if status != 200:
+            return "ProxyAuthRequired" if status == 407 else "ProxyRefused"
+        passed.append("Connect")
+        begin("Tls", config["connect"], outer)
+        inner = Tunnel(outer, context)
+        passed.append("Tls")
+        begin("Endpoint", config["read"], inner)
+        report["status"] = exchange(inner, GET)
+        passed.append("Endpoint")
+        report["failed"] = None
+        return "Reachable"
+
+
+def attempt(config, context, deadline, report, path, body, marks, credential):
     proxy = config["proxy"]
     host = config.get("origin", MODEL)
     target = proxy or (host, 443)
@@ -180,6 +250,8 @@ def attempt(config, context, deadline, report, path, body, marks):
 
     with conn:
         passed.append("Tcp")
+        if config.get("proxyTls"):
+            return authenticate_proxy(config, context, conn, begin, report, credential)
         if proxy:
             begin("Connect", config["read"], conn)
             status = exchange(conn, CONNECT)
@@ -205,7 +277,25 @@ def attempt(config, context, deadline, report, path, body, marks):
             return "Reachable"
 
 
-def run(config, body=None):
+def run(config, body=None, credential=None):
+    if config.get("proxyTls") and (
+        not config.get("proxy") or config.get("gateway") or config.get("remote")
+    ):
+        return {"code": "PolicyDenied", "passed": [], "attempt": 0}
+    if credential is not None or config.get("proxyKey"):
+        if (
+            not config.get("proxyKey")
+            or not config.get("proxyTls")
+            or config["ca"] is not None
+            or config["attempts"] != 1
+        ):
+            return {"code": "PolicyDenied", "passed": [], "attempt": 0}
+        if (
+            not credential
+            or len(credential) > 512
+            or not re.fullmatch(rb"[!-9;-~]+:[!-~]+", credential)
+        ):
+            return {"code": "MissingCredential", "passed": [], "attempt": 0}
     path = None
     if "origin" in config or "request" in config:
         path = fetch_path(config.get("origin", ""), config.get("request", ""))
@@ -228,7 +318,7 @@ def run(config, body=None):
             report = {"passed": [], "attempt": number}
             marks = []
             try:
-                code = attempt(config, context, deadline, report, path, body, marks)
+                code = attempt(config, context, deadline, report, path, body, marks, credential)
             except (TimeoutError, socket.timeout):
                 code = "Timeout"
             except socket.gaierror:
@@ -258,7 +348,13 @@ def run(config, body=None):
 if __name__ == "__main__":
     try:
         payload = bytearray()
-        result = run(json.load(sys.stdin), payload)
+        config = json.loads(sys.stdin.buffer.readline(131073))
+        key = None
+        if config.get("proxyKey"):
+            frame = sys.stdin.buffer.readline(514)
+            if frame.endswith(b"\n"):
+                key = frame[:-1]
+        result = run(config, payload, key)
         # Binary payload travels only on the private pipe to the guest.
         sys.stdout.buffer.write(json.dumps(result).encode("ascii") + b"\n")
         if result["code"] == "Reachable":

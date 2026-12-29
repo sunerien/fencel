@@ -211,6 +211,8 @@ impl Service {
             .write_all(&key)
             .and_then(|_| input.write_all(b"\n"))
             .and_then(|_| input.write_all(&permit.body))
+            // serde_json emits compact, newline-free bytes even for multiline prompts.
+            .and_then(|_| input.write_all(b"\n"))
             .map_err(|_| Fault::Unavailable)?;
         drop(input);
         Ok(())

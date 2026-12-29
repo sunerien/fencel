@@ -26,11 +26,12 @@ pub(super) struct Draft {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(serialize_with = "network::serialize_endpoint")]
     pub proxy: String,
 }
 
 impl Draft {
-    fn profile(&self) -> network::Profile {
+    pub(super) fn profile(&self) -> network::Profile {
         network::Profile {
             mode: if self.proxy.is_empty() {
                 network::Mode::Direct
@@ -56,6 +57,7 @@ impl Draft {
             || self.port == 0
             || self.host.len() > 180
             || !(network::valid_host(&self.host) || self.host.parse::<std::net::Ipv6Addr>().is_ok())
+            || self.profile().proxy_tls()
             || self.profile().remote_route().is_err()
         {
             return Err(Fault::Invalid);
