@@ -142,7 +142,19 @@ impl Docker {
             target: None,
         })
     }
+    fn endpoint(&self) -> Result<fs::Metadata, Code> {
+        let path = self
+            .socket
+            .strip_prefix("unix://")
+            .ok_or(Code::InvalidConfig)?;
+        let meta = fs::symlink_metadata(path).map_err(|_| Code::Unavailable)?;
+        if !meta.file_type().is_socket() {
+            return Err(Code::Denied);
+        }
+        Ok(meta)
+    }
     fn identity(&self) -> Result<String, Code> {
+        self.endpoint()?;
         let info = self.command(&["info", "--format", "{{.ID}}/{{.OSType}}/{{.Architecture}}"])?;
         let id = info
             .strip_suffix("/linux/aarch64")
@@ -406,6 +418,22 @@ impl Docker {
     }
 }
 impl Engine for Docker {
+    #[cfg(feature = "local-runtime")]
+    fn endpoint_epoch(&self) -> Result<String, Code> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let m = self.endpoint()?;
+        // This is evidence of endpoint replacement, never an authorization.
+        let epoch = format!(
+            "{}:{}:{}:{}:{}",
+            self.engine,
+            m.dev(),
+            m.ino(),
+            m.ctime(),
+            m.ctime_nsec()
+        );
+        Ok(format!("{:x}", Sha256::digest(epoch.as_bytes())))
+    }
     #[cfg(feature = "local-runtime")]
     fn diagnostic_engine(&self) -> Option<&Docker> {
         Some(self)
@@ -782,6 +810,15 @@ impl Engine for Docker {
     }
     fn stop(&mut self, r: &Resource) -> Result<(), Code> {
         let data = self.verified(r)?;
+        // A container ID survives a process restart. Compare the incarnation
+        // again at the last inspect before issuing the stop, including quarantine.
+        if r.started
+            .as_deref()
+            .is_some_and(|s| data["State"]["StartedAt"] != s)
+            || data["State"]["Running"] != true
+        {
+            return Err(Code::Conflict);
+        }
         self.command(&[
             "stop",
             "--timeout",
@@ -838,4 +875,24 @@ fn storage_failure_reports_only_a_recovery_category() {
         assert_eq!(docker_failure(err.as_bytes()), Code::StorageFull);
     }
     assert_eq!(docker_failure(b"permission denied"), Code::Unavailable);
+}
+
+#[cfg(all(test, feature = "local-runtime"))]
+#[test]
+fn recovery_endpoint_epoch_distinguishes_replacement_and_rejects_symlinks() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine");
+    let old = dir.path().join("previous");
+    let _first = UnixListener::bind(&path).unwrap();
+    let engine = Docker::configured("/bin/false", path.to_str().unwrap()).unwrap();
+    let epoch = engine.endpoint_epoch().unwrap();
+    assert_eq!(epoch, engine.endpoint_epoch().unwrap());
+    fs::rename(&path, &old).unwrap();
+    assert_eq!(engine.endpoint_epoch(), Err(Code::Unavailable));
+    symlink(&old, &path).unwrap();
+    assert_eq!(engine.endpoint_epoch(), Err(Code::Denied));
+    fs::remove_file(&path).unwrap();
+    let _second = UnixListener::bind(&path).unwrap();
+    assert_ne!(engine.endpoint_epoch().unwrap(), epoch);
 }

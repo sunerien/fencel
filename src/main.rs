@@ -26,6 +26,8 @@ fn main() -> ExitCode {
         #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--doctor" => return local::doctor::stdout(),
         #[cfg(feature = "local-runtime")]
+        Some(arg) if arg == "--inspect" => return local::inspection::stdout(),
+        #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--local" => return local::ui::launch(),
         #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--local-view" => return local::ui::view(),

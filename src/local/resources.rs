@@ -79,6 +79,9 @@ impl<E: Engine> Runtime<E> {
         match op {
             Op::Inspect { id } => {
                 let r = self.book.get(id)?;
+                if self.observe_phase(r)? != r.phase {
+                    return Err(Code::SnapshotRequired);
+                }
                 let sample = if r.phase == Phase::Running {
                     Some(self.engine.measure(r)?)
                 } else {
@@ -336,6 +339,10 @@ fn live_resources() {
         };
         assert_eq!(entries.len(), 1);
         run.engine.command(&["start", &cid]).unwrap();
+        let snapshot = run.inspect_json().unwrap();
+        let observed = &snapshot["items"][1];
+        assert_eq!(observed["recorded"], "stopped");
+        assert_eq!(observed["observed"], "restarted");
         run.engine
             .command(&["stop", "--timeout", "3", &cid])
             .unwrap();
@@ -346,6 +353,15 @@ fn live_resources() {
                 failed: 1
             })
         ));
+        run.engine.command(&["start", &cid]).unwrap();
+        assert_eq!(run.apply(Action::Stop { id: ids[1] }), Err(Code::Conflict));
+        assert_eq!(
+            run.engine
+                .command(&["inspect", "--format", "{{.State.Running}}", &cid])
+                .unwrap(),
+            "true"
+        );
+        run.apply(Action::Stop { id: ids[1] }).unwrap();
         let Page::Preview { token, entries, .. } = run.resources(plan).unwrap() else {
             panic!()
         };

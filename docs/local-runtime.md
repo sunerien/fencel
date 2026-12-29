@@ -192,9 +192,15 @@ establish current runtime state on a disconnected target.
   A pending stop can resume after verification on the local engine.
   If removal was interrupted, refresh and review any surviving compute again.
 - Restarted means the container start timestamp changed. Oom and Missing
-  reflect an engine-reported OOM or absent container. A daemon restart
-  with unchanged identity and unchanged guest timestamp is indistinguishable
-  from a brief outage. Refresh after restoring the original connection.
+  reflect an engine-reported OOM or absent container. The endpoint warning
+  indicates a possible daemon or socket forwarder restart. Restore the
+  original connection and refresh before retrying. A transparent daemon
+  restart can leave both the endpoint and guest unchanged.
+- For a live JSON sample, close the controller and run
+  `target/debug/fencel --inspect` with the selected engine. Compare
+  `recorded` with `observed`. On nonzero exit, inspect `error` and
+  keep the previous journal. See [ADR 0012](adr/0012-lifecycle-recovery.md)
+  for the schema, interruption cases and limits.
 - On an invalid journal or failed write, quit, preserve the state directory,
   and compare a private backup with the actual engine and resource IDs.
   Restore the last compatible journal only after verifying ownership.
