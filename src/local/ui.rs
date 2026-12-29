@@ -6,6 +6,10 @@ pub(super) use hosts::exercise_hosts;
 mod keys;
 mod limits;
 mod messages;
+mod navigation;
+use navigation::Navigation;
+#[cfg(test)]
+mod navigation_tests;
 #[cfg(test)]
 pub(super) use messages::exercise_messages;
 mod settings;
@@ -14,7 +18,7 @@ use super::transfer::{Failure, Files, Grant, Page};
 use super::*;
 use crate::{
     ipc,
-    view::{header, panel, theme},
+    view::{panel, theme},
 };
 use cpui::{App, Color, Ui};
 use doctor::events::{self, Error as Reason, Kind, Trace};
@@ -88,7 +92,7 @@ struct Activity {
     #[serde(rename = "p")]
     phase: Phase,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Row {
     id: u64,
     #[serde(rename = "n")]
@@ -173,7 +177,11 @@ pub(super) fn serve<E: Engine>(
             socket,
             &Snapshot {
                 request,
-                error: Some(Code::Denied),
+                error: Some(if req.grant == grant && req.version != VERSION {
+                    Code::Incompatible
+                } else {
+                    Code::Denied
+                }),
                 done: true,
                 ..Default::default()
             },
@@ -600,6 +608,7 @@ pub(crate) fn launch() -> ExitCode {
 }
 
 pub(super) struct Client {
+    nav: Navigation,
     targets: hosts::State,
     next_check: Option<Instant>,
     socket: UnixDatagram,
@@ -629,6 +638,7 @@ impl Client {
             .map_err(|_| Code::Unavailable)?;
         Ok(Self {
             socket,
+            nav: Navigation::default(),
             targets: hosts::State::default(),
             next_check: None,
             grant: 0,
@@ -682,6 +692,7 @@ impl Client {
         }
         self.cancelled = false;
         self.request += 1;
+        self.nav.request = Some(action);
         let req = Request {
             context: self.targets.active,
             host: matches!(
@@ -747,21 +758,44 @@ impl Client {
             if !disconnect && (!self.pending || msg.request != self.request) {
                 continue;
             }
+            if msg.done
+                && msg.generation == 0
+                && let Some(error) = msg.error
+            {
+                self.interrupted(error);
+                continue;
+            }
+            // A sequence only has meaning inside one host journal. The first
+            // successful snapshot after a change replaces every view binding.
+            let replacement = self.state.generation != 0 && msg.generation != self.state.generation;
             if let Some(page) = &msg.hosts {
-                if self.targets.active != page.active {
-                    self.next = (0, network::Route::Offline, network::Egress::Offline);
-                    self.template = Template::Dev;
-                    self.hidden = false;
+                if self.targets.active != page.active || replacement {
+                    self.reset_selection();
+                    self.targets = hosts::State::default();
+                } else if msg.seq < self.state.seq {
+                    continue;
                 }
                 self.targets.accept(page);
+            } else if replacement {
+                if !(self.nav.request == Some(Action::Refresh)
+                    && msg.dashboard()
+                    && msg.done
+                    && msg.error.is_none()
+                    && msg.generation != 0)
+                {
+                    return Err(Code::SnapshotRequired);
+                }
+                self.reset_selection();
             } else if msg.seq < self.state.seq {
                 continue;
             }
-            if msg.hosts.is_none()
-                && self.state.generation != 0
-                && self.state.generation != msg.generation
+            if !msg.done
+                && msg.seq == self.state.seq
+                && self.state.request == msg.request
+                && msg.file.as_ref().and_then(|f| f.progress)
+                    <= self.state.file.as_ref().and_then(|f| f.progress)
             {
-                return Err(Code::SnapshotRequired);
+                continue;
             }
             self.pending = !msg.done;
             if let Some(Ok(page)) = &msg.execution {
@@ -776,6 +810,7 @@ impl Client {
             } else if msg.api.is_none() {
                 self.messages = messages::View::default();
             }
+            self.nav.observe(&msg);
             self.state = msg;
             self.clock = Instant::now();
         }
@@ -820,6 +855,11 @@ impl Client {
         .is_ok()
     }
     fn content(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
+        if !self.pending
+            && let Some(error) = self.state.error
+        {
+            return self.recover(ui, error);
+        }
         if self.pending && self.diagnosing {
             ui.heading("Running diagnostics");
             if self.cancelled {
@@ -846,26 +886,37 @@ impl Client {
             );
         }
         if let Some(page) = &self.state.hosts {
-            return self.targets.panel(ui, page, self.pending);
+            let action = self.targets.panel(ui, page, self.pending);
+            if page.stale {
+                self.stale_rows(ui);
+            }
+            return action;
         }
-        let local = self.targets.active == 0;
         if let Some(page) = &self.state.api {
-            return self.messages.panel(
+            let action = self.messages.panel(
                 ui,
                 page,
                 self.pending,
                 self.clock.elapsed(),
                 self.state.error.is_some(),
             );
+            if action == Some(Action::Refresh) {
+                self.nav.api = None;
+            }
+            return action;
         }
         if let Some(page) = &self.state.execution {
-            return self.terminal.panel(
+            let action = self.terminal.panel(
                 ui,
                 page,
                 self.pending,
                 self.clock.elapsed(),
                 self.state.error.is_some(),
             );
+            if action == Some(Action::Refresh) {
+                self.nav.terminal = None;
+            }
+            return action;
         }
         if self.pending && self.credential_pending {
             ui.heading("Waiting for Keychain");
@@ -941,347 +992,16 @@ impl Client {
             return files_panel(ui, page);
         }
 
-        let mut action = None;
-        ui.row()
-            .w_fill()
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.text(if local {
-                    "Local sandboxes"
-                } else {
-                    "SSH sandboxes"
-                })
-                .text_size(24)
-                .font_bold();
-                if !self.pending && ui.button("Hosts").outline().clicked() {
-                    action = Some(Action::Host {
-                        op: remote::Op::List,
-                    })
-                }
-                if local && !self.pending && ui.button("Credentials").outline().clicked() {
-                    action = Some(keys::open(self.name));
-                }
-                if local && !self.pending && ui.button("Network settings").outline().clicked() {
-                    action = Some(NetOp::load(self.next.0));
-                }
-                if !self.pending && ui.button("Refresh").outline().clicked() {
-                    action = Some(Action::Refresh)
-                }
-            });
-        ui.row().w_fill().items_center().justify_between().children(|ui|{
-            ui.text("Linux ARM64   /   No direct egress   /   1 CPU   /   512 MiB   /   64 processes").muted();
-            if !self.pending && ui.button("Diagnostics").outline().clicked(){action=Some(diagnostics::open(if local{self.next.0}else{0}))}
-        });
-        if self.pending {
-            ui.text("Checking resources…").muted();
-        }
-        if self.state.endpoint_changed {
-            ui.text("Docker endpoint changed since launch. The daemon or socket forwarder may have restarted.");
-        }
-        if let Some(code) = self.state.error {
-            ui.heading(format!("Last operation: {code:?}"));
-            let hint = match code {
-                Code::StorageFull => {
-                    "Storage full. Free space on the host or engine, then reopen and inspect before retrying."
-                }
-                Code::IsolationUnavailable => {
-                    "Network isolation check failed. Compute removed. Refresh to review retained files."
-                }
-                Code::GatewayUnavailable => {
-                    "Gateway verification failed. Compute removed. Refresh to review retained files."
-                }
-                Code::Denied => "Check ownership and your selected engine. No automatic retry.",
-                Code::Conflict => "Review existing workspaces and refresh before trying again.",
-                Code::InvalidState => "Preserve the journal and relaunch to recover from disk.",
-                _ => {
-                    "State is unconfirmed. Check Docker and the verified local images, then refresh."
-                }
-            };
-            ui.text(hint);
-            return action;
-        }
-        ui.row().w_fill().gap(16).items_stretch().children(|ui| {
-            panel(ui, |ui| {
-                ui.heading("New sandbox");
-                ui.text("15 min lifetime · 5 min idle · Files retained on expiry.")
-                    .muted();
-                if !self.pending {
-                    ui.row().gap(8).children(|ui| {
-                        for name in [Workspace::Studio, Workspace::Scratch] {
-                            let b = ui.button(format!("{name:?}")).small();
-                            if (if self.name == name {
-                                b.primary()
-                            } else {
-                                b.outline()
-                            })
-                            .clicked()
-                            {
-                                self.name = name
-                            }
-                        }
-                    });
-                    ui.row().gap(8).children(|ui| {
-                        for (t, label) in [
-                            (Template::Dev, "Development"),
-                            (Template::Assistant, "Assistant"),
-                        ] {
-                            if !local && t == Template::Assistant {
-                                continue;
-                            }
-                            let b = ui.button(label).small();
-                            if (if self.template == t {
-                                b.primary()
-                            } else {
-                                b.outline()
-                            })
-                            .clicked()
-                            {
-                                self.template = t
-                            }
-                        }
-                    });
-                    ui.text(&crate::domain::CATALOG.tools).text_sm();
-                    if !self.state.rows.is_empty()
-                        && ui.button("Preview cleanup").small().outline().clicked()
-                    {
-                        action = Some(limits::action(resources::Op::Review { only: None }))
-                    }
-                    let route = match self.next.1 {
-                        network::Route::Offline => "Offline",
-                        network::Route::Direct => "Direct",
-                        network::Route::Proxy => "HTTP proxy",
-                        network::Route::ExplicitBypass => "Direct · Proxy bypass",
-                    };
-                    ui.text(format!("Next check · {route} (r{})", self.next.0))
-                        .text_sm();
-                    if self.next.2 == network::Egress::CodeV1 {
-                        ui.text("Claude Code · Assistant only · Paid session")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::MessagesV1 {
-                        ui.text("Claude API · Paid approval per message")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::FetchV1 {
-                        ui.text("HTTPS GET · Approval per request")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::ModelsV1 {
-                        ui.text("Gateway v1 · API status only")
-                            .text_sm()
-                            .font_medium();
-                    }
-                    if self
-                        .state
-                        .rows
-                        .iter()
-                        .any(|r| r.name == self.name && r.phase != Phase::Retained)
-                    {
-                        ui.text("This slot is occupied.").muted();
-                    } else if self.next.2 == network::Egress::CodeV1
-                        && self.template != Template::Assistant
-                    {
-                        ui.text("Select the assistant template.").muted();
-                    } else if ui.button("Create sandbox").primary().clicked() {
-                        match random() {
-                            Ok(id) => {
-                                action = Some(Action::Create {
-                                    profile: self.next.0,
-                                    id,
-                                    name: self.name,
-                                    template: self.template,
-                                })
-                            }
-                            Err(err) => self.state.error = Some(err),
-                        }
-                    }
-                }
-            });
-            panel(ui, |ui| {
-                ui.heading("Workspaces");
-                if !self.state.rows.is_empty() && !self.pending {
-                    if ui
-                        .button(if self.hidden {
-                            "Include dotfiles · On"
-                        } else {
-                            "Include dotfiles · Off"
-                        })
-                        .small()
-                        .outline()
-                        .clicked()
-                    {
-                        self.hidden = !self.hidden
-                    }
-                    ui.text("2 MiB per file · 16 MiB total · 2,048 entries")
-                        .text_sm()
-                        .muted();
-                }
-                if self.state.rows.is_empty() {
-                    ui.text("No workspaces yet.").muted();
-                }
-                for row in &self.state.rows {
-                    let id = row.id;
-                    ui.text(format!(
-                        "{:?} · {} · {:?}",
-                        row.name,
-                        row.template.id(),
-                        row.phase
-                    ))
-                    .font_semibold();
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.text(format!("{id:016x}")).mono().text_sm();
-                        if local
-                            && !self.pending
-                            && ui
-                                .button(format!("Route r{}", row.profile))
-                                .small()
-                                .outline()
-                                .clicked()
-                        {
-                            action = Some(NetOp::load(row.profile));
-                        }
-                        let code = row.gateway == network::Egress::CodeV1;
-                        if !self.pending
-                            && ui
-                                .button(if code { "Claude Code" } else { "Terminal" })
-                                .small()
-                                .outline()
-                                .clicked()
-                        {
-                            self.terminal.code = code;
-                            action = Some(Action::Execution {
-                                id,
-                                op: execution::Op::List,
-                            });
-                        }
-                    });
-                    if self.pending {
-                        continue;
-                    }
-                    if row.gateway == network::Egress::MessagesV1
-                        && ui.button("Claude API").small().outline().clicked()
-                    {
-                        action = Some(Action::Api {
-                            id,
-                            op: api::Op::Open,
-                        })
-                    }
-                    if row.gateway == network::Egress::FetchV1
-                        && ui.button("Review HTTPS access").small().outline().clicked()
-                    {
-                        action = Some(Action::Network {
-                            op: NetOp::Review {
-                                id,
-                                revision: row.profile,
-                            },
-                        });
-                    }
-                    if row.gateway == network::Egress::ModelsV1 {
-                        ui.text("GET api.anthropic.com · No key").text_sm().muted();
-                        if ui.button("Check API status").small().outline().clicked() {
-                            action = Some(Action::Network {
-                                op: NetOp::Gateway {
-                                    id,
-                                    revision: row.profile,
-                                },
-                            });
-                        }
-                    }
-                    if matches!(
-                        row.phase,
-                        Phase::Running | Phase::Restarted | Phase::Stopped | Phase::Retained
-                    ) {
-                        ui.row().gap(6).children(|ui| {
-                            if row.phase != Phase::Retained
-                                && ui.button("Import folder").small().outline().clicked()
-                            {
-                                action = Some(Action::Files {
-                                    op: Files::Import {
-                                        id,
-                                        hidden: self.hidden,
-                                    },
-                                })
-                            }
-                            if ui.button("Files & export").small().outline().clicked() {
-                                action = Some(Action::Files {
-                                    op: Files::Browse {
-                                        id,
-                                        hidden: self.hidden,
-                                    },
-                                })
-                            }
-                        });
-                    }
-                    if ui.button("Resources").small().outline().clicked() {
-                        action = Some(limits::action(resources::Op::Inspect { id }))
-                    }
-                    match row.phase {
-                        Phase::Running | Phase::Restarted => {
-                            if ui.button("Stop").outline().clicked() {
-                                action = Some(Action::Stop { id })
-                            }
-                        }
-                        Phase::Retained => {
-                            if let Some((_, confirm)) =
-                                self.state.confirm.filter(|(target, _)| *target == id)
-                            {
-                                ui.text(if row.gateway == network::Egress::MessagesV1 {
-                                    "Permanently delete workspace files and local API replies?"
-                                } else {
-                                    "Delete all files in this volume permanently?"
-                                });
-                                if ui.button("Confirm permanent deletion").outline().clicked() {
-                                    action = Some(Action::Purge { id, confirm })
-                                }
-                                if ui.button("Keep files").clicked() {
-                                    action = Some(Action::Refresh)
-                                }
-                            } else if ui.button("Review deletion").outline().clicked() {
-                                action = Some(Action::Preview { id })
-                            }
-                        }
-                        Phase::Stopped
-                        | Phase::Failed
-                        | Phase::Missing
-                        | Phase::Oom
-                        | Phase::CleanupRequired
-                            if ui.button("Remove compute · Keep files").outline().clicked() =>
-                        {
-                            action = Some(limits::action(resources::Op::Review { only: Some(id) }))
-                        }
-                        _ => {}
-                    }
-                    ui.separator();
-                }
-            });
-        });
-        ui.heading("Recent activity");
-        for e in &self.state.events {
-            ui.text(format!(
-                "{:02}   op {}   {:016x}   {:?}",
-                e.seq, e.operation, e.id, e.phase
-            ))
-            .mono()
-            .text_sm();
-        }
-        action
+        self.dashboard(ui)
     }
 }
 impl App for Client {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let awaiting_reply = self.pending;
         if let Err(e) = self.receive() {
-            self.pending = false;
-            self.state.error = Some(e)
+            self.interrupted(e);
         }
-        let watch = self.state.api.is_none()
-            && self.state.execution.is_none()
-            && self.state.settings.is_none()
-            && self.state.credential.is_none()
-            && !self.state.rows.is_empty()
-            && self.state.error.is_none()
-            && self.state.confirm.is_none();
+        let watch = self.watching();
         // Wake an idle CPUI view for controller notices without polling Docker.
         if !self.pending
             && self.targets.active != 0
@@ -1315,28 +1035,29 @@ impl App for Client {
             });
         }
         ui.column().fill().bg(Color::hex(0xf4f7f6)).children(|ui| {
-            if self.targets.active == 0 {
-                header(ui, "LOCAL DEVELOPMENT")
-            } else {
-                header(ui, &format!("SSH  /  {}", self.targets.alias))
-            }
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(28).gap(16).children(|ui| {
-                    let mut action = self.content(ui);
-                    if action.is_none()
-                        && !self.pending
-                        && watch
-                        && self.clock.elapsed() > Duration::from_secs(10)
-                    {
-                        action = Some(Action::Refresh)
-                    }
-                    if let Some(a) = action
-                        && let Err(err) = self.send(a)
-                    {
-                        self.state.error = Some(err)
-                    }
-                });
-            });
+            let navigate = self.bar(ui);
+            ui.key(
+                (self.targets.active, self.nav.page, self.state.panel_key()),
+                |ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column().w_fill().p(22).gap(14).children(|ui| {
+                            let mut action = navigate.or_else(|| self.content(ui));
+                            if action.is_none()
+                                && !self.pending
+                                && watch
+                                && self.clock.elapsed() > Duration::from_secs(10)
+                            {
+                                action = Some(Action::Refresh)
+                            }
+                            if let Some(a) = action
+                                && let Err(err) = self.send(a)
+                            {
+                                self.interrupted(err)
+                            }
+                        });
+                    })
+                },
+            );
         });
         if self.pending {
             ui.request_repaint();
@@ -1350,7 +1071,9 @@ pub(crate) fn view() -> ExitCode {
         let grant = ipc::receive(&socket)?;
         let mut client = Client::new(socket)?;
         client.grant = grant;
-        client.send(Action::Refresh)?;
+        if let Err(e) = client.send(Action::Refresh) {
+            client.interrupted(e);
+        }
         Ok::<_, Code>(client)
     };
     let Ok(client) = ready() else {

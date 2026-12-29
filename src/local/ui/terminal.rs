@@ -618,6 +618,14 @@ pub(in crate::local) fn exercise_terminal(run: &mut Runtime<Docker>) {
     assert!(visible(&ctx, "Failed · exit 7"));
     assert!(client.terminal.out.text.0.contains("36 120"));
     assert!(client.terminal.out.text.0.contains("中文"));
+    for tab in ["Files", "Events", "Terminal"] {
+        click(&mut ctx, &mut target, &mut client, tab);
+        serve(&server, run, 91, &mut last).unwrap();
+        ctx.frame(&mut target, &mut client);
+    }
+    assert_eq!(client.terminal.session, Some(session));
+    assert!(visible(&ctx, "Failed · exit 7"));
+    assert!(client.terminal.out.text.0.contains("中文"));
 }
 #[cfg(test)]
 mod tests {
