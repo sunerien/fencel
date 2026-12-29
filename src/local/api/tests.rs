@@ -92,7 +92,7 @@ fn fixture() -> Command {
     let mut cmd = python();
     cmd.arg(r#"import json,sys,time
 assert sys.stdin.buffer.readline()==b"synthetic-private-key\n"
-data=json.load(sys.stdin)
+data=json.loads(sys.stdin.buffer.readline())
 assert data==dict(model="example-id",max_tokens=128,stream=True,messages=[dict(role="user",content="private prompt")])
 print('{"request":"req_test","http":200}', flush=True)
 print('{"input":7,"output":1}',flush=True)
@@ -319,7 +319,7 @@ fn live_messages_explicit_attachment_and_save() {
         let mut cmd = python();
         cmd.arg(r#"import json,sys
 assert sys.stdin.buffer.readline()==b"synthetic-private-key\n"
-assert json.load(sys.stdin)["messages"]==[{"role":"user","content":"private prompt\n\nFile: notes.txt\napproved"}]
+assert json.loads(sys.stdin.buffer.readline())["messages"]==[{"role":"user","content":"private prompt\n\nFile: notes.txt\napproved"}]
 print('{"request":"req_mock","http":200}')
 print('{"input":9,"output":11}')
 print('{"text":"**plain** 中文"}')
@@ -476,4 +476,55 @@ fn cancelled_worker_releases_its_lock_with_a_duplicate_still_open() {
     drop(run.api_service);
     assert_eq!(current().reply.state, State::Cancelled);
     drop(duplicate);
+}
+
+#[test]
+fn adapter_accepts_one_bounded_frame_without_waiting_for_all_writer_copies() {
+    use std::io::Read;
+    for (body, expected, keep_open) in [
+        (b"{}\n".to_vec(), true, true),
+        ([vec![b'x'; 4096], vec![b'\n']].concat(), true, true),
+        (b"{}".to_vec(), false, false),
+        ([vec![b'x'; 4097], vec![b'\n']].concat(), false, false),
+        (vec![b'\n'], false, false),
+    ] {
+        // Exercise the shipped adapter entry point with the network operation replaced.
+        let request = r#"
+def request(key, body, emit, destination):
+    assert key == 'synthetic-private-key'
+    print(len(body), flush=True)
+main(None)"#;
+        let mut child = python()
+            .arg(format!("{ADAPTER}{request}"))
+            .arg("15")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let held = keep_open.then(|| {
+            std::os::fd::AsFd::as_fd(&pipe)
+                .try_clone_to_owned()
+                .unwrap()
+        });
+        pipe.write_all(b"synthetic-private-key\n").unwrap();
+        pipe.write_all(&body).unwrap();
+        drop(pipe);
+        let done = network::wait_worker(&mut child, 4, &mut || false);
+        drop(held);
+        assert_eq!(done, Ok(()));
+        let mut observed = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut observed)
+            .unwrap();
+        if expected {
+            assert_eq!(observed.trim(), (body.len() - 1).to_string());
+        } else {
+            assert!(observed.is_empty());
+        }
+    }
 }

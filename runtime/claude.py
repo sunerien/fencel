@@ -209,10 +209,15 @@ def main(public_destination):
         sys.stdout.buffer.write(row)
         sys.stdout.buffer.flush()
 
-    key = sys.stdin.buffer.readline(514).rstrip(b"\n")
-    body = sys.stdin.buffer.read(4097)
-    if not re.fullmatch(rb"[A-Za-z0-9_.-]{16,512}", key) or not 0 < len(body) <= 4096:
+    # Each private pipe carries one compact request. A duplicate writer in a
+    # concurrent spawn must not delay dispatch or turn a partial write into a POST.
+    key_frame = sys.stdin.buffer.readline(514)
+    frame = sys.stdin.buffer.readline(4098)
+    if not re.fullmatch(rb"[A-Za-z0-9_.-]{16,512}\n", key_frame):
         return
+    if not frame.endswith(b"\n") or not 2 <= len(frame) <= 4097:
+        return
+    key, body = key_frame[:-1], frame[:-1]
     # An independent upper bound if the supervising controller exits unexpectedly.
     seconds = int(sys.argv[1])
     if not 1 <= seconds <= 120:
