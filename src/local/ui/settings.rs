@@ -11,13 +11,6 @@ impl NetOp {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Dns {
-    None,
-    Mac,
-    MacThenProxy,
-}
-
-#[derive(Serialize, Deserialize)]
 struct Details {
     site: Site,
     route: Route,
@@ -28,6 +21,9 @@ struct Details {
     #[serde(skip_serializing_if = "Option::is_none")]
     gateway_id: Option<u64>,
     authentication: String,
+    proxy_tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_removed: Option<bool>,
     destination: String,
     no_proxy: Option<String>,
 }
@@ -35,11 +31,7 @@ struct Details {
 impl Details {
     fn new(profile: &Profile, site: Site) -> Self {
         let route = profile.route();
-        let dns = match (site, route) {
-            (Site::Remote, _) | (_, Route::Offline) => Dns::None,
-            (_, Route::Proxy) => Dns::MacThenProxy,
-            _ => Dns::Mac,
-        };
+        let dns = profile.dns(site);
         Self {
             site,
             route,
@@ -49,6 +41,8 @@ impl Details {
             policy: NetworkProfile::Offline,
             gateway_id: None,
             authentication: "unchecked".into(),
+            proxy_tls: profile.proxy_tls(),
+            key_removed: None,
             destination: if matches!(profile.egress, Egress::MessagesV1 | Egress::CodeV1) {
                 "https://api.anthropic.com/v1/messages".into()
             } else if profile.egress == Egress::FetchV1 {
@@ -124,7 +118,9 @@ pub(super) fn reply<E: Engine>(
         NetOp::Load { revision } | NetOp::Save { revision, .. } | NetOp::Test { revision, .. } => {
             revision
         }
-        NetOp::Review { revision, .. } | NetOp::Gateway { revision, .. } => revision,
+        NetOp::Review { revision, .. }
+        | NetOp::Gateway { revision, .. }
+        | NetOp::ProxyKey { revision, .. } => revision,
         NetOp::Cancel => return Ok(()),
     };
     let preview = run.gateway_preview.take();
@@ -145,7 +141,22 @@ pub(super) fn reply<E: Engine>(
         problem: None,
         saved_now: false,
     };
-    if let NetOp::Review { id, .. } = op {
+    if let NetOp::ProxyKey { remove, .. } = op {
+        use credentials::proxy::Intent;
+        if req.draft.is_some() || page.saved.secret.is_none() {
+            page.problem = Some(Problem::Stale);
+        } else {
+            let intent = if remove {
+                Intent::Remove
+            } else {
+                Intent::Store
+            };
+            match run.authorize_proxy(revision, &page.saved, intent) {
+                Ok(_) => page.details.key_removed = Some(remove),
+                Err(e) => page.problem = Some(e),
+            }
+        }
+    } else if let NetOp::Review { id, .. } = op {
         if page.saved.egress != Egress::FetchV1
             || req.draft.is_some()
             || run.gateway_resource(id, revision).is_err()
@@ -206,7 +217,15 @@ pub(super) fn reply<E: Engine>(
                     }
                     NetOp::Test { site, .. } => {
                         page.details = Details::new(draft, site);
-                        run.probe(draft, site, &mut cancel)
+                        if site == Site::Mac && draft.secret.is_some() {
+                            if draft != &page.saved {
+                                Err(Problem::Stale)
+                            } else {
+                                run.probe_with_key(revision, draft, &mut cancel)
+                            }
+                        } else {
+                            run.probe(draft, site, &mut cancel)
+                        }
                     }
                     _ => unreachable!(),
                 };
@@ -294,8 +313,8 @@ fn proxy_fields(ui: &mut Ui<'_>, draft: &mut Profile) {
         ui.text("Proxy address").font_medium();
         ui.text_input(&mut draft.endpoint)
             .aria_label("Proxy address")
-            .placeholder("http://host:port · No credentials")
-            .max_length(207);
+            .placeholder("http:// or https:// · Host and port only")
+            .max_length(208);
     });
     ui.row().gap(8).children(|ui| {
         if button(ui, "Proxy SecretRef", draft.secret.is_some(), draft.bypass) {
@@ -563,7 +582,7 @@ impl Settings {
         let valid = draft.check(Site::Mac);
         let empty = draft.mode == Mode::HttpProxy && draft.endpoint.is_empty();
         if empty {
-            ui.text("Enter an HTTP proxy address and port to test or save.")
+            ui.text("Enter an HTTP or HTTPS proxy address and port. Use HTTPS for a proxy key.")
                 .text_sm()
                 .muted();
         } else if draft.egress == Egress::FetchV1 {
@@ -581,6 +600,12 @@ impl Settings {
         } else {
             let route = match draft.route() {
                 Route::Offline => "Offline · No DNS or connection",
+                Route::Proxy if draft.secret.is_some() && *draft != self.saved => {
+                    "Save this revision before setting its Keychain entry."
+                }
+                Route::Proxy if draft.proxy_tls() => {
+                    "Mac resolves HTTPS proxy · Proxy resolves model · Two TLS checks"
+                }
                 Route::Proxy => "Mac resolves proxy · Proxy resolves model",
                 Route::ExplicitBypass => "Direct connection · Proxy bypassed for api.anthropic.com",
                 Route::Direct => "Direct connection · Mac resolves model",
@@ -600,6 +625,14 @@ impl Settings {
                 ("Test on Mac", Site::Mac),
                 ("Check remote support", Site::Remote),
             ] {
+                if draft.secret.is_some() && (changed || site == Site::Remote) {
+                    continue;
+                }
+                let name = if draft.secret.is_some() {
+                    "Test with key"
+                } else {
+                    name
+                };
                 if button(
                     ui,
                     name,
@@ -613,6 +646,15 @@ impl Settings {
                     action = Some(Action::Network {
                         op: NetOp::Test { revision, site },
                     });
+                }
+            }
+            if !changed && draft.secret.is_some() {
+                for (label, remove) in [("Set proxy key", false), ("Remove proxy key", true)] {
+                    if choice(ui, label, false) {
+                        action = Some(Action::Network {
+                            op: NetOp::ProxyKey { revision, remove },
+                        });
+                    }
                 }
             }
             if changed {
@@ -649,6 +691,12 @@ impl Settings {
             hint(ui, problem);
         } else if let Some(report) = &self.report {
             show_report(ui, report, draft);
+        } else if let Some(removed) = self.details.key_removed {
+            ui.text(if removed {
+                "Local proxy key removed. The profile remains saved."
+            } else {
+                "Proxy key saved for this revision. Approve each test separately."
+            });
         } else if self.saved_now {
             ui.text(format!(
                 "Saved r{revision} on this Mac. Select it to use it for a new sandbox."
@@ -656,7 +704,10 @@ impl Settings {
             .font_medium();
         }
         ui.column().w_fill().gap(5).children(|ui| {
-            if draft.mode != Mode::Offline {
+            if matches!(draft.egress, Egress::MessagesV1 | Egress::CodeV1) {
+                ui.text("Messages use a separate direct gateway and explicit API key approval.")
+                    .text_sm();
+            } else if draft.mode != Mode::Offline {
                 ui.text(format!(
                     "GET {} · TLS verification required · No API key",
                     self.details.destination
@@ -710,10 +761,14 @@ fn show_report(ui: &mut Ui<'_>, report: &Report, profile: &Profile) {
     for stage in [
         Stage::Dns,
         Stage::Tcp,
+        Stage::ProxyTls,
         Stage::Connect,
         Stage::Tls,
         Stage::Endpoint,
     ] {
+        if stage == Stage::ProxyTls && !profile.proxy_tls() {
+            continue;
+        }
         let state = if report.passed.contains(&stage) {
             "OK"
         } else if report.failed == Some(stage) {
@@ -726,6 +781,7 @@ fn show_report(ui: &mut Ui<'_>, report: &Report, profile: &Profile) {
         let label = match stage {
             Stage::Dns => "DNS",
             Stage::Tcp => "TCP",
+            Stage::ProxyTls => "Proxy TLS",
             Stage::Connect => "CONNECT",
             Stage::Tls => "TLS",
             Stage::Endpoint => "Endpoint",

@@ -981,7 +981,7 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
     );
     assert!(visible(
         &ctx,
-        "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
+        "Use HTTPS, System CA and one attempt. Save the revision and set its proxy key."
     ));
     click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
     for button in ["Attempts 1", "System CA", "Offline", "Direct", "HTTP proxy"] {
@@ -2087,4 +2087,138 @@ fn recovery_late_exit_agrees_across_refresh_inspection_and_resource_details() {
         assert_eq!(run.apply(Action::Refresh), Err(Code::Conflict));
         assert_eq!(run.inspect_json(), Err(Code::Conflict));
     }
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_https_proxy_revisions_require_fresh_explicit_key_access() {
+    use network::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut run = Runtime::open(&path, Fake::default()).unwrap();
+    let mut profile = Profile {
+        mode: Mode::HttpProxy,
+        endpoint: "https://proxy.example.test:8443".into(),
+        secret: Some(SecretRef::Proxy),
+        ..Profile::default()
+    };
+    assert_eq!(profile.check(Site::Mac), Ok(()));
+    assert_eq!(profile.route(), Route::Proxy);
+    assert_eq!(profile.check(Site::Remote), Err(Problem::UnsupportedTarget));
+    assert_eq!(run.save_profile(0, profile.clone()), Ok(1));
+    // Passive checks and unattended diagnostics cannot use the SecretRef.
+    assert!(matches!(
+        run.probe(&profile, Site::Mac, &mut || panic!()),
+        Err(Problem::MissingCredential)
+    ));
+    for other in [
+        Profile {
+            bypass: true,
+            ..profile.clone()
+        },
+        Profile {
+            ca: Trust::LocalPem,
+            ..profile.clone()
+        },
+        Profile {
+            attempts: 2,
+            ..profile.clone()
+        },
+        Profile {
+            egress: Egress::MessagesV1,
+            ..profile.clone()
+        },
+        Profile {
+            endpoint: "http://proxy.example.test:8443".into(),
+            ..profile.clone()
+        },
+        Profile {
+            endpoint: "https://private-marker@proxy.example.test:8443".into(),
+            ..profile.clone()
+        },
+    ] {
+        assert!(other.check(Site::Mac).is_err());
+        assert!(run.save_profile(1, other).is_err());
+    }
+    profile.budget = Budget::Quick;
+    assert_eq!(run.save_profile(1, profile.clone()), Ok(2));
+    assert_eq!(run.book.profile(1).unwrap().budget, Budget::Normal);
+    run.apply(Action::Create {
+        id: 8,
+        name: Workspace::Studio,
+        template: Template::Dev,
+        profile: 1,
+    })
+    .unwrap();
+    assert_eq!(run.book.get(8).unwrap().network, NetworkProfile::Offline);
+    let sample = run.inspect_json().unwrap();
+    let details = &sample["items"][0]["network"];
+    assert_eq!(details["route"], "Proxy");
+    assert_eq!(details["guest"], "offline");
+    assert_eq!(details["dns"], "MacThenProxy");
+    assert_eq!(details["environment"], "ignored");
+    assert_eq!(details["proxyAuthentication"], "Keychain");
+    assert_eq!(details["modelAuthentication"], "unchecked");
+    assert_eq!(details["totalSeconds"], 15);
+    let public = sample.to_string();
+    assert!(!public.contains("private-marker") && !public.contains("proxy.example"));
+    let journal = std::fs::read_to_string(path.join(FILE)).unwrap();
+    assert!(!journal.contains("private-marker"));
+    drop(run);
+    assert_eq!(
+        Runtime::open(&path, Fake::default())
+            .unwrap()
+            .book
+            .profile(2),
+        Ok(profile)
+    );
+}
+
+#[cfg(feature = "local-runtime")]
+#[test]
+fn network_https_proxy_gui_requires_a_saved_revision_and_handles_locked_keys() {
+    use super::ui::{Client, serve};
+    use crate::tests::{click, visible};
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let (server, view) = UnixDatagram::pair().unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    let mut client = Client::new(view).unwrap();
+    let mut ctx = cpui::Context::new(crate::view::theme());
+    let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+    let mut last = 0;
+    let mut pump = |ctx: &mut cpui::Context, target: &mut cpui::Offscreen, client: &mut Client| {
+        serve(&server, &mut run, 0, &mut last).unwrap();
+        ctx.frame(target, client);
+    };
+    client.send(Action::Refresh).unwrap();
+    pump(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Network settings");
+    pump(&mut ctx, &mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "HTTP proxy");
+    click(&mut ctx, &mut target, &mut client, "Proxy address");
+    ctx.input.text = "https://proxy.example.test:443".into();
+    ctx.frame(&mut target, &mut client);
+    ctx.frame(&mut target, &mut client);
+    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    assert!(!visible(&ctx, "Set proxy key"));
+    click(&mut ctx, &mut target, &mut client, "Save revision");
+    pump(&mut ctx, &mut target, &mut client);
+    for button in ["Set proxy key", "Test with key", "Remove proxy key"] {
+        assert!(visible(&ctx, button), "{button}");
+        click(&mut ctx, &mut target, &mut client, button);
+        pump(&mut ctx, &mut target, &mut client);
+        assert!(visible(
+            &ctx,
+            "Unlock the Mac Keychain and retry in the same revision."
+        ));
+    }
+    click(&mut ctx, &mut target, &mut client, "Attempts 1");
+    assert!(!visible(&ctx, "Set proxy key"));
+    assert!(!visible(&ctx, "Test with key"));
+    assert!(!visible(&ctx, "Remove proxy key"));
+    assert_eq!(run.book.profiles.len(), 1);
 }

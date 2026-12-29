@@ -1,9 +1,11 @@
 """Local TLS and CONNECT fixtures. Never resolve or contact a provider."""
 
+import base64
 import io
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import ssl
 import subprocess
@@ -36,7 +38,7 @@ class Preflight(unittest.TestCase):
         config = Path(temp.name) / "openssl.cnf"
         config.write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n"
-            "[ext]\nsubjectAltName=DNS:api.anthropic.com,DNS:packages.example.test\nbasicConstraints=critical,CA:TRUE\n"
+            "[ext]\nsubjectAltName=DNS:api.anthropic.com,DNS:packages.example.test,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
         )
         subprocess.run(
             [
@@ -124,6 +126,141 @@ class Preflight(unittest.TestCase):
 
         self.addCleanup(finish)
         return port
+
+    def secure_proxy(self, status=200, trusted=True, model_trusted=True):
+        """Tunnel a real model TLS stream through a TLS-wrapped loopback proxy."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(3)
+        self.addCleanup(listener.close)
+        self.config.update(
+            proxy=["127.0.0.1", listener.getsockname()[1]], proxyTls=True, ca=None, proxyKey=True
+        )
+        self.errors = []
+
+        def model(conn):
+            try:
+                with conn, self.server.wrap_socket(conn, server_side=True) as tls:
+                    self.requests.append(headers(tls))
+                    tls.sendall(b"HTTP/1.1 401 Needs authentication\r\nX: private-marker\r\n\r\n")
+            except ssl.SSLError as exc:
+                if model_trusted:
+                    self.errors.append(exc)
+            except (OSError, AssertionError) as exc:
+                self.errors.append(exc)
+
+        def serve():
+            try:
+                with listener.accept()[0] as raw:
+                    raw.settimeout(3)
+                    with self.server.wrap_socket(raw, server_side=True) as outer:
+                        self.requests.append(headers(outer))
+                        outer.sendall(
+                            f"HTTP/1.1 {status} proxy\r\nX: private-marker\r\n\r\n".encode()
+                        )
+                        if status != 200:
+                            return
+                        a, b = socket.socketpair()
+                        b.settimeout(3)
+                        upstream = threading.Thread(target=model, args=(b,))
+                        upstream.start()
+                        with a:
+                            while True:
+                                ready = select.select([a, outer], [], [], 3)[0]
+                                if not ready:
+                                    raise TimeoutError
+                                source = ready[0]
+                                data = source.recv(16384)
+                                if not data:
+                                    break
+                                (outer if source is a else a).sendall(data)
+                        upstream.join(3)
+                        self.assertFalse(upstream.is_alive())
+            except ssl.SSLError as exc:
+                if trusted:
+                    self.errors.append(exc)
+            except (OSError, AssertionError) as exc:
+                self.errors.append(exc)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+
+        def finish():
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            if self.errors:
+                raise self.errors[0]
+
+        self.addCleanup(finish)
+
+    def authenticated_probe(self, trusted=True, model_trusted=True):
+        def trust(allowed):
+            return ssl.create_default_context(cadata=self.ca if allowed else None)
+
+        model_context = trust(model_trusted)
+        proxy_context = trust(trusted)
+        with patch.object(
+            ssl, "create_default_context", side_effect=[model_context, proxy_context]
+        ):
+            report = probe.run(self.config, credential=b"fixture:private-marker")
+        public = json.dumps(report)
+        self.assertNotIn("private-marker", public)
+        self.assertNotIn("Authorization", public)
+        self.assertNotIn("127.0.0.1", public)
+        self.assertNotIn(base64.b64encode(b"fixture:private-marker").decode(), public)
+        return report
+
+    def test_proxy_key_is_only_sent_to_the_verified_tls_proxy(self):
+        self.secure_proxy()
+        report = self.authenticated_probe()
+        self.assertEqual(report["code"], "Reachable")
+        self.assertEqual(report["status"], 401)
+        self.assertEqual(report["passed"], ["Dns", "Tcp", "ProxyTls", "Connect", "Tls", "Endpoint"])
+        token = base64.b64encode(b"fixture:private-marker")
+        self.assertEqual(
+            self.requests,
+            [
+                probe.CONNECT[:-2] + b"Proxy-Authorization: Basic " + token + b"\r\n\r\n",
+                probe.GET,
+            ],
+        )
+
+    def test_proxy_key_rejected_without_retry_or_model_request(self):
+        self.secure_proxy(407)
+        report = self.authenticated_probe()
+        self.assertEqual((report["code"], report["failed"]), ("ProxyAuthRequired", "Connect"))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_proxy_certificate_checked_before_credentials(self):
+        self.secure_proxy(trusted=False)
+        report = self.authenticated_probe(trusted=False)
+        self.assertEqual((report["code"], report["failed"]), ("Certificate", "ProxyTls"))
+        self.assertFalse(self.requests)
+
+    def test_inner_certificate_checked_after_proxy_authentication(self):
+        self.secure_proxy(model_trusted=False)
+        report = self.authenticated_probe(model_trusted=False)
+        self.assertEqual((report["code"], report["failed"]), ("Certificate", "Tls"))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_proxy_credentials_fail_closed_before_dns(self):
+        self.config.update(proxy=["127.0.0.1", 8456], proxyTls=True, ca=None, proxyKey=True)
+        with patch.object(socket, "getaddrinfo", side_effect=AssertionError):
+            for changed in [
+                {"proxyTls": False},
+                {"proxy": None},
+                {"remote": True},
+                {"gateway": True},
+                {"ca": self.ca},
+                {"attempts": 2},
+                {"proxyKey": False},
+            ]:
+                report = probe.run({**self.config, **changed}, credential=b"name:private-marker")
+                self.assertEqual(report["code"], "PolicyDenied")
+            for secret in (None, b":pwd", b"user:", b"user:p\r\n", b"plain", b"a:" + 511 * b"b"):
+                report = probe.run(self.config, credential=secret)
+                self.assertEqual(report["code"], "MissingCredential")
 
     def check_gateway(self, report, expected):
         self.assertEqual(report["code"], expected)

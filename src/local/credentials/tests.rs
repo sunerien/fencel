@@ -254,7 +254,27 @@ fn live_credential_sessions_leave_no_artifacts() {
         .create(root.join("isolated.keychain"))
         .unwrap();
     let vault = platform::Keychain(chain);
+    let profile = proxy_fixture(&mut run);
     let mut markers = Vec::new();
+    for _ in 0..2 {
+        let value = format!("local:synthetic-{:016x}", random().unwrap());
+        run.proxy_key(&vault, 1, &profile, proxy::Intent::Store, |_, _, _| {
+            Ok(Some(Zeroizing::new(value.as_bytes().to_vec())))
+        })
+        .unwrap();
+        let key = run
+            .proxy_key(&vault, 1, &profile, proxy::Intent::Test, |_, _, _| Ok(None))
+            .unwrap()
+            .unwrap();
+        assert!(key.as_slice() == value.as_bytes());
+        assert!(
+            vault
+                .read(&slot().account(run.book.generation))
+                .unwrap()
+                .is_none()
+        );
+        markers.push(value);
+    }
     let mut ids = vec![];
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (workspace, template, purpose) in [
@@ -266,7 +286,7 @@ fn live_credential_sessions_leave_no_artifacts() {
                 id,
                 name: workspace,
                 template,
-                profile: 0,
+                profile: 1,
             })
             .unwrap();
             ids.push(id);
@@ -314,6 +334,14 @@ fn live_credential_sessions_leave_no_artifacts() {
                 .unwrap();
             assert_eq!(page.completed, Some(change));
             assert!(!serde_json::to_string(&page).unwrap().contains(&marker));
+            let inspection = run.inspect_json().unwrap().to_string();
+            let journal = std::fs::read_to_string(state.join(FILE)).unwrap();
+            assert!(
+                markers
+                    .iter()
+                    .all(|m| !inspection.contains(m) && !journal.contains(m))
+            );
+            assert!(!inspection.contains("proxy.example.test"));
             let check = run.engine.credential_worker(&r).unwrap();
             assert!(!format!("{check:?}").contains(&marker));
             for args in [
@@ -397,6 +425,15 @@ fn live_credential_sessions_leave_no_artifacts() {
         let confirm = run.preview(id).unwrap();
         run.apply(Action::Purge { id, confirm }).unwrap();
     }
+    run.proxy_key(&vault, 1, &profile, proxy::Intent::Remove, |_, _, _| {
+        Ok(None)
+    })
+    .unwrap();
+    assert!(
+        !vault
+            .reference(&proxy::account(run.book.generation, 1, &profile))
+            .unwrap()
+    );
     result.unwrap();
 }
 
@@ -601,4 +638,99 @@ fn empty_installation_keeps_the_same_reference_after_restart_without_replaying_a
         Err(Fault::Stale)
     ));
     assert!(v.read("").unwrap().is_some());
+}
+
+fn proxy_fixture(run: &mut Runtime<impl Engine>) -> network::Profile {
+    let profile = network::Profile {
+        mode: network::Mode::HttpProxy,
+        endpoint: "https://proxy.example.test:443".into(),
+        secret: Some(network::SecretRef::Proxy),
+        ..Default::default()
+    };
+    assert_eq!(run.save_profile(0, profile.clone()), Ok(1));
+    profile
+}
+
+#[test]
+fn network_proxy_key_binds_an_explicit_action_to_the_saved_origin() {
+    use super::proxy::Intent;
+    use network::Problem;
+    let (_dir, mut run) = fixture();
+    let profile = proxy_fixture(&mut run);
+    let vault = Memory::default();
+    let set = |p: &network::Profile, bytes: &[u8]| {
+        run.proxy_key(&vault, 1, p, Intent::Store, |_, _, _| {
+            Ok(Some(Zeroizing::new(bytes.to_vec())))
+        })
+    };
+    let read = || {
+        run.proxy_key(&vault, 1, &profile, Intent::Test, |p, r, intent| {
+            assert_eq!(p, profile.endpoint);
+            assert_eq!(r, 1);
+            assert_eq!(intent, Intent::Test);
+            Ok(None)
+        })
+    };
+    assert!(matches!(read(), Err(Problem::MissingCredential)));
+    for rejected in [
+        &b"no-password"[..],
+        b"name:",
+        b":password",
+        b"u:p\r\n",
+        b"u:p\0",
+        &[b'x'; 513],
+    ] {
+        assert!(matches!(
+            set(&profile, rejected),
+            Err(Problem::InvalidCredential)
+        ));
+        assert!(vault.0.borrow().is_none());
+    }
+    let mut changed = profile.clone();
+    changed.endpoint = "https://other.example.test:443".into();
+    assert!(matches!(
+        run.proxy_key(&vault, 1, &changed, Intent::Test, |_, _, _| panic!()),
+        Err(Problem::Stale)
+    ));
+    assert!(matches!(
+        run.proxy_key(&vault, 0, &profile, Intent::Test, |_, _, _| panic!()),
+        Err(Problem::Stale)
+    ));
+    assert!(set(&profile, b"user:private-marker").unwrap().is_none());
+    assert!(matches!(
+        run.proxy_key(&vault, 1, &profile, Intent::Remove, |_, _, _| Err(
+            Fault::Cancelled
+        )),
+        Err(Problem::Cancelled)
+    ));
+    assert!(read().unwrap().unwrap().as_slice() == b"user:private-marker");
+    set(&profile, b"new:replacement").unwrap();
+    assert!(read().unwrap().unwrap().as_slice() == b"new:replacement");
+    assert!(
+        run.proxy_key(&vault, 1, &profile, Intent::Remove, |_, _, _| Ok(None))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(read(), Err(Problem::MissingCredential)));
+    assert!(
+        !serde_json::to_string(&run.book)
+            .unwrap()
+            .contains("private-marker")
+    );
+}
+
+#[test]
+fn network_proxy_key_accounts_are_separate_from_providers_and_revisions() {
+    let (_dir, mut run) = fixture();
+    let profile = proxy_fixture(&mut run);
+    let account = proxy::account(1, 1, &profile);
+    assert_ne!(account, proxy::account(1, 2, &profile));
+    assert_ne!(account, proxy::account(2, 1, &profile));
+    assert_ne!(account, slot().account(1));
+    let changed = network::Profile {
+        endpoint: "https://other.example.test:443".into(),
+        ..profile
+    };
+    assert_ne!(account, proxy::account(1, 1, &changed));
+    assert!(!account.contains("proxy.example.test"));
 }

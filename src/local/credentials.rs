@@ -75,6 +75,7 @@ fn describe(value: Option<&[u8]>) -> Status {
 }
 
 pub(super) mod platform;
+pub(super) mod proxy;
 pub(super) type Key = Zeroizing<Vec<u8>>;
 
 pub(super) fn api_key(workspace: Workspace, generation: u64) -> ResultOf<Key> {

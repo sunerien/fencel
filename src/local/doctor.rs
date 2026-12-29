@@ -45,6 +45,7 @@ pub(super) enum Finding {
     Dns,
     Tcp,
     Proxy,
+    ProxyTls,
     Tls,
     Endpoint,
     Network(Problem),
@@ -91,7 +92,7 @@ impl Finding {
                 "Reference only. If missing or locked, review Credentials for this workspace."
             }
             Self::CredentialReference => {
-                "Inspect references in Credentials. No Keychain secret was read."
+                "Use Test with key for a proxy. No Keychain secret was read."
             }
             Self::ModelAuth => {
                 "Authentication is untested. An HTTP response only confirms connectivity."
@@ -101,6 +102,7 @@ impl Finding {
             }
             Self::Dns => "Check first-hop DNS. A proxy may resolve the destination.",
             Self::Tcp => "Check the route to the first hop.",
+            Self::ProxyTls => "Verify the proxy hostname, system CA and clock.",
             Self::Proxy => "Check CONNECT support if using a proxy.",
             Self::Tls => "Check certificate trust, hostname and clock.",
             Self::Endpoint => {
@@ -255,11 +257,7 @@ impl Checks {
         self.add(
             Location::Mac,
             Finding::CredentialReference,
-            if profile.secret.is_some() {
-                Status::Fail
-            } else {
-                Status::Skipped
-            },
+            Status::Skipped,
             t,
         );
         self.add(Location::Route, Finding::ModelAuth, Status::Skipped, t);
@@ -271,6 +269,7 @@ impl Checks {
         for (stage, code) in [
             (Stage::Dns, Finding::Dns),
             (Stage::Tcp, Finding::Tcp),
+            (Stage::ProxyTls, Finding::ProxyTls),
             (Stage::Connect, Finding::Proxy),
             (Stage::Tls, Finding::Tls),
             (Stage::Endpoint, Finding::Endpoint),
@@ -575,8 +574,9 @@ impl<E: Engine> Runtime<E> {
                     c.add(Location::Mac, Finding::Key(purpose), status, start)
                 }
             }
-            c.passive(&profile, deep);
-            if deep {
+            let unattended = deep && profile.secret.is_none();
+            c.passive(&profile, unattended);
+            if unattended {
                 let t = Instant::now();
                 if !poll() {
                     let result = self.probe(&profile, network::Site::Mac, &mut poll);

@@ -11,6 +11,7 @@ pub(super) enum NetOp {
     Load { revision: u8 },
     Save { revision: u8, expected: u8 },
     Test { revision: u8, site: Site },
+    ProxyKey { revision: u8, remove: bool },
     Review { id: u64, revision: u8 },
     Gateway { id: u64, revision: u8 },
     Cancel,
@@ -145,6 +146,8 @@ pub(super) enum Problem {
     RemoteLocalhost,
     UnsupportedTarget,
     MissingCredential,
+    InvalidCredential,
+    KeychainUnavailable,
     HistoryFull,
     Stale,
     Unavailable,
@@ -169,15 +172,19 @@ impl Problem {
     pub(in crate::local) fn hint(self) -> &'static str {
         match self {
             Self::InvalidProfile => {
-                "Use http://host:port only. Remove credentials, paths and query strings."
+                "Use http://host:port or https://proxy.example.com:port. Omit credentials and paths."
             }
             Self::RemoteLocalhost => {
                 "Remote loopback belongs to the remote host. No request was sent."
             }
             Self::UnsupportedTarget => "Use Hosts for remote checks. No request was sent.",
             Self::MissingCredential => {
-                "Proxy SecretRef is unavailable. Authenticated proxies are disabled."
+                "Use HTTPS, System CA and one attempt. Save the revision and set its proxy key."
             }
+            Self::InvalidCredential => {
+                "Use user:password with visible ASCII characters, up to 512 bytes."
+            }
+            Self::KeychainUnavailable => "Unlock the Mac Keychain and retry in the same revision.",
             Self::HistoryFull => "Revision limit reached. Choose an existing revision.",
             Self::Stale => "Reopen settings and review the latest revision.",
             Self::Unavailable => {
@@ -193,7 +200,7 @@ impl Problem {
             Self::TcpFailure => "Check connectivity to the selected endpoint.",
             Self::ProxyRefused => "Check the proxy address, port and CONNECT permission.",
             Self::ProxyAuthRequired => {
-                "HTTP 407 · Proxy authentication required. Do not enter a password."
+                "HTTP 407 · Check the HTTPS proxy key. Keep credentials out of the address."
             }
             Self::Certificate => {
                 "Check the CA and hostname. Certificate verification remains enabled."
@@ -244,7 +251,7 @@ fn serialize_origin<S: serde::Serializer>(host: &str, serializer: S) -> Result<S
     serializer.serialize_str(host)
 }
 
-fn serialize_endpoint<S: serde::Serializer>(
+pub(super) fn serialize_endpoint<S: serde::Serializer>(
     endpoint: &str,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -255,7 +262,10 @@ fn serialize_endpoint<S: serde::Serializer>(
 }
 
 fn parse_proxy(endpoint: &str) -> Option<(&str, u16)> {
-    let authority = endpoint.strip_prefix("http://")?;
+    let secure = endpoint.starts_with("https://");
+    let authority = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))?;
     let (host, raw) = authority.rsplit_once(':')?;
     let port = raw.parse::<u16>().ok()?;
     if authority.len() > 200 || port == 0 || raw != port.to_string() {
@@ -265,10 +275,44 @@ fn parse_proxy(endpoint: &str) -> Option<(&str, u16)> {
         ip.parse::<Ipv6Addr>().ok()?;
         return Some((ip, port));
     }
-    valid_host(host).then_some((host, port))
+    // Avoid search-domain expansion for an authenticated proxy name.
+    (valid_host(host) && (!secure || host.contains('.'))).then_some((host, port))
 }
 
+#[cfg(feature = "local-runtime")]
+#[derive(Serialize, Deserialize)]
+pub(super) enum Dns {
+    None,
+    Mac,
+    MacThenProxy,
+}
 impl Profile {
+    #[cfg(feature = "local-runtime")]
+    pub(super) fn dns(&self, site: Site) -> Dns {
+        match (site, self.route()) {
+            (Site::Remote, _) | (_, Route::Offline) => Dns::None,
+            (_, Route::Proxy) => Dns::MacThenProxy,
+            _ => Dns::Mac,
+        }
+    }
+
+    #[cfg(feature = "local-runtime")]
+    pub(super) fn summary(&self) -> serde_json::Value {
+        let (connect, read, total) = self.budget.seconds();
+        serde_json::json!({
+            "site":Site::Mac,"source":"local-profile","environment":"ignored",
+            "route":self.route(),"dns":self.dns(Site::Mac),
+            "connectSeconds":connect,"readSeconds":read,"totalSeconds":total,
+            "attempts":self.attempts,"modelTrust":self.ca,"proxyTls":self.proxy_tls(),
+            "proxyAuthentication":if self.secret.is_some() {"Keychain"} else {"none"},
+            "modelAuthentication":"unchecked","noProxy":self.bypass.then_some("api.anthropic.com"),
+            "guest":NetworkProfile::Offline,"gateway":self.egress
+        })
+    }
+
+    pub(super) fn proxy_tls(&self) -> bool {
+        self.route() == Route::Proxy && self.endpoint.starts_with("https://")
+    }
     pub(super) fn proxy(&self) -> Option<(&str, u16)> {
         parse_proxy(&self.endpoint)
     }
@@ -316,7 +360,9 @@ impl Profile {
             self.remote_route()?;
             return Err(Problem::UnsupportedTarget);
         }
-        if self.secret.is_some() {
+        if self.secret.is_some()
+            && (!self.proxy_tls() || self.ca != Trust::System || self.attempts != 1)
+        {
             return Err(Problem::MissingCredential);
         }
         Ok(())

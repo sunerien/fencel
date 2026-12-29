@@ -35,6 +35,7 @@ fn reject_untrusted_arguments_and_inherited_routes() {
         "http://localhost:8080",
         "http://127.0.0.1:443",
         "http://u:p@host:3128",
+        "https://proxy.example.test:443",
         "http://[::1]:8080",
     ] {
         assert!(
@@ -394,4 +395,19 @@ fn live_ssh() {
     let confirm = run.preview(id).unwrap();
     run.apply(Action::Purge { id, confirm }).unwrap();
     assert_eq!(run.book.get(id).unwrap().phase, Phase::Purged);
+}
+
+#[test]
+fn network_remote_userinfo_is_rejected_before_private_serialization() {
+    for text in [
+        "http://name:private-marker@proxy.test:8080",
+        "http://proxy.test:8080\r\nAuthorization: private-marker",
+    ] {
+        let d = Draft {
+            proxy: text.into(),
+            ..draft()
+        };
+        assert_eq!(d.validate(), Err(Fault::Invalid));
+        assert!(serde_json::to_string(&d).is_err());
+    }
 }

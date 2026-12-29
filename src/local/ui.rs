@@ -669,7 +669,13 @@ impl Client {
             _ => None,
         };
         self.diagnosing = matches!(action, Action::Doctor { .. });
-        self.credential_pending = matches!(action, Action::Credential { .. });
+        self.credential_pending = matches!(
+            action,
+            Action::Credential { .. }
+                | Action::Network {
+                    op: NetOp::ProxyKey { .. }
+                }
+        );
         self.transfer = matches!(action, Action::Files { .. });
         if self.transfer {
             self.hidden = false;
@@ -779,6 +785,7 @@ impl Client {
                     if self.transfer
                         || self.diagnosing
                         || self.credential_pending
+                        || matches!(self.network_op, Some(NetOp::Test { .. }))
                         || self.targets.active != 0
                         || self.state.resources.is_some()
                         || self.state.hosts.is_some()
@@ -899,7 +906,7 @@ impl Client {
                 NetOp::Save { .. } => {
                     ui.heading("Saving network revision");
                 }
-                NetOp::Cancel => {}
+                NetOp::Cancel | NetOp::ProxyKey { .. } => {}
             }
             return None;
         }

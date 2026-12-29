@@ -87,7 +87,13 @@ impl State {
             .font_medium();
         ui.text("SSH agent only · No agent forwarding · /var/run/docker.sock")
             .muted();
-        if ui.button("Review host key").primary().clicked() {
+        let route = self.form.profile();
+        if let Err(problem) = route.remote_route() {
+            ui.text(problem.hint()).text_sm();
+        } else if route.proxy_tls() {
+            ui.text("Remote checks support an HTTP proxy without credentials.")
+                .text_sm();
+        } else if ui.button("Review host key").primary().clicked() {
             return Some(action(Op::Review { id }));
         }
         if ui.button("Cancel").outline().clicked() {
@@ -185,6 +191,29 @@ impl State {
                         r.code,
                         r.status.map_or_else(|| "—".into(), |s| s.to_string())
                     ));
+                    let dns = if d.proxy.is_empty() {
+                        "Host resolves model"
+                    } else {
+                        "Host resolves proxy · Proxy resolves model"
+                    };
+                    ui.text(format!("{dns} · Guest offline · Account unchecked"))
+                        .text_sm();
+                    if let network::Finding::Failure(reason) = r.code {
+                        let hint = match reason {
+                            network::Problem::ProxyAuthRequired => {
+                                "HTTP 407 · Host checks cannot use Mac proxy credentials."
+                            }
+                            network::Problem::AddressDenied => {
+                                "Remote DNS resolved to a loopback or unspecified address."
+                            }
+                            other => other.hint(),
+                        };
+                        if let Some(stage) = r.failed {
+                            ui.text(format!("{stage:?} · {hint}")).text_sm();
+                        } else {
+                            ui.text(hint).text_sm();
+                        }
+                    }
                 }
                 let mut next = None;
                 ui.row().gap(8).children(|ui| {
@@ -403,8 +432,9 @@ mod tests {
             user: "b".repeat(32),
             host: "c".repeat(180),
             port: 65535,
-            proxy: "d".repeat(207),
+            proxy: format!("http://{l}.{l}.{l}.abc:1234", l = "d".repeat(63)),
         };
+        assert_eq!(draft.proxy.len(), 207);
         let hosts = remote::Page {
             active: id,
             alias: draft.alias.clone(),
