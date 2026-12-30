@@ -105,8 +105,9 @@ for connection tests, redaction, file retention and recovery.
 
 ## Commands and terminals
 
-Use **Terminal** on a running sandbox created with this build. Legacy idle
-containers can be stopped and removed normally. Create a new sandbox to
+Use **Terminal** on a running sandbox created with this build. Recognized legacy
+supervisors lack session counts. Their stop review shows an unknown count
+and still checks ownership and the running instance. Create a new sandbox to
 use the session service. Imported files never start commands automatically.
 
 - **Run command** takes a JSON argument array. Try `["pwd"]` or
