@@ -63,7 +63,7 @@ impl Navigation {
         self.page = page;
     }
 
-    fn selected(&self) -> Option<Row> {
+    pub(super) fn selected(&self) -> Option<Row> {
         let id = self.page.id()?;
         self.rows.iter().find(|r| r.id == id).copied()
     }
@@ -429,6 +429,73 @@ fn files_available(phase: Phase) -> bool {
 }
 
 impl Client {
+    pub(super) fn session_context(&self, ui: &mut Ui<'_>) -> Option<Action> {
+        let row = self.nav.selected()?;
+        let (id, purpose, setup) = if let Some(page) = &self.state.api {
+            (
+                self.messages.id,
+                credentials::Purpose::Api,
+                matches!(
+                    page,
+                    Err(_)
+                        | Ok(api::Page::Home { .. }
+                            | api::Page::Reply(api::Reply {
+                                state: api::State::Authentication
+                                    | api::State::Permission
+                                    | api::State::Network
+                                    | api::State::Tls,
+                                ..
+                            }))
+                ),
+            )
+        } else if let Some(page) = &self.state.execution
+            && self.terminal.code
+        {
+            (
+                self.terminal.id,
+                credentials::Purpose::Code,
+                matches!(
+                    page,
+                    Err(_) | Ok(execution::Page::Code { review: None, .. })
+                ),
+            )
+        } else {
+            return None;
+        };
+        if row.id != id || self.targets.active != 0 {
+            return None;
+        }
+        let mut action = None;
+        ui.row().w_fill().gap(10).items_center().children(|ui| {
+            ui.text(format!(
+                "{:?} · {:?} · Profile r{}",
+                row.name, row.phase, row.profile
+            ))
+            .font_medium()
+            .text_sm();
+            if setup && !self.pending {
+                if ui.button("Manage key").small().outline().clicked() {
+                    action = Some(Action::Credential {
+                        slot: credentials::SecretRef::new(row.name, purpose),
+                        op: credentials::Op::Show,
+                    })
+                }
+                if ui.button("Network settings").small().outline().clicked() {
+                    action = Some(NetOp::load(row.profile))
+                }
+                if ui.button("Diagnostics").small().outline().clicked() {
+                    action = Some(diagnostics::open(row.profile))
+                }
+            }
+        });
+        if setup {
+            ui.text("Live model access unverified. Subscription login is unavailable.")
+                .text_sm()
+                .muted();
+        }
+        action
+    }
+
     pub(super) fn dashboard(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
         let local = self.targets.active == 0;
         if self.pending {

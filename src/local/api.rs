@@ -62,9 +62,23 @@ fn identifier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+pub(super) fn credential_like(text: &str) -> bool {
+    text.contains("PRIVATE KEY-----")
+        || text.split("sk-ant-").skip(1).any(|tail| {
+            tail.as_bytes().get(..12).is_some_and(|prefix| {
+                prefix
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+            })
+        })
+}
+
 impl Draft {
     pub fn validate(&self) -> Result<(), Fault> {
-        if self.model.len() > 96
+        if [&self.model, &self.message, &self.file]
+            .into_iter()
+            .any(|s| credential_like(s))
+            || self.model.len() > 96
             || !self.model.split('.').all(identifier)
             || self.message.trim().is_empty()
             || !self.message.chars().all(safe)
@@ -110,6 +124,8 @@ pub(super) enum State {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Reply {
     pub session: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelling: bool,
     pub model: String,
     pub state: State,
     pub http: Option<u16>,
@@ -145,6 +161,22 @@ pub(super) enum Page {
     Saved {
         session: u64,
     },
+}
+
+impl Page {
+    pub(super) fn answers(&self, op: Op) -> bool {
+        match (self, op) {
+            (Self::Home { .. }, Op::Open) | (Self::Preview { .. }, Op::Review) => true,
+            (Self::Saved { session }, Op::Save { session: id }) => *session == id,
+            (Self::Reply(reply), Op::Send { token: session } | Op::Cancel { session }) => {
+                reply.session == session && reply.offset == 0
+            }
+            (Self::Reply(reply), Op::Read { session, offset }) => {
+                reply.session == session && reply.offset == offset
+            }
+            _ => false,
+        }
+    }
 }
 
 struct Permit {
@@ -398,7 +430,11 @@ impl<E: Engine> Runtime<E> {
             Op::Cancel { session } => {
                 let record = find(session)?;
                 record.cancel()?;
-                record.page(0)
+                let mut page = record.page(0)?;
+                if let Page::Reply(reply) = &mut page {
+                    reply.cancelling = reply.state == State::Streaming;
+                }
+                Ok(page)
             }
             Op::Save { session } => {
                 let record = find(session)?;
@@ -432,7 +468,22 @@ impl<E: Engine> Runtime<E> {
                 {
                     return Err(Fault::Invalid);
                 }
+                if credential_like(&content) {
+                    return Err(Fault::Invalid);
+                }
                 let key = resolve(workspace)?;
+                // Neither the provider payload nor the persisted model ID may
+                // contain the credential selected for this request.
+                if key.is_empty()
+                    || [&draft.model, &content].into_iter().any(|field| {
+                        field
+                            .as_bytes()
+                            .windows(key.len())
+                            .any(|bytes| bytes == key.as_slice())
+                    })
+                {
+                    return Err(Fault::Invalid);
+                }
                 let digest: [u8; 32] = Sha256::digest(&*key).into();
                 let token = random().map_err(|_| Fault::Unavailable)?;
                 let body = serde_json::to_vec(&serde_json::json!({
@@ -505,6 +556,30 @@ impl<E: Engine> Runtime<E> {
                 Record::initial(meta).page(0)
             }
         }
+    }
+
+    /// Export only the existing response. Never reconstruct a prompt,
+    /// reattach the selected file or start another provider request.
+    pub(super) fn history_text(&self, r: &Resource, session: u64) -> Result<String, Fault> {
+        if self.engine.remote()
+            || self
+                .book
+                .profile(r.profile)
+                .map_err(|_| Fault::Denied)?
+                .egress
+                != network::Egress::MessagesV1
+        {
+            return Err(Fault::Denied);
+        }
+        let reply = record::list(&self.store, self.book.generation, r)?
+            .into_iter()
+            .map(|entry| entry.reply)
+            .find(|reply| reply.session == session)
+            .ok_or(Fault::Denied)?;
+        if reply.state == State::Streaming || reply.text.is_empty() {
+            return Err(Fault::Invalid);
+        }
+        Ok(reply.text)
     }
 
     pub(super) fn remove_messages(&self, id: u64) -> Result<(), Code> {

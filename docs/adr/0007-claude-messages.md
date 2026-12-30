@@ -100,7 +100,20 @@ lock before waiting for active workers. An independent alarm bounds the
 network worker if the controller crashes.
 
 The response cache survives stop and compute removal. Explicit save creates
-a new file in the guest workspace. Confirmed permanent deletion clears the
+a new file in the guest workspace. A separate **Export reply** review
+uses the controller's private history for a single completed or interrupted
+response. It checks the sandbox, slot, profile, session and retained volume.
+The same confirmed destination, rejection rules and no-overwrite worker
+as [file exports](../workspace-transfers.md) apply. The view cannot choose
+an arbitrary response path or supply bytes for publication.
+
+An incoming page must match the requested operation, session and UTF-8
+offset. Only the active view holds the retry draft. A retry starts another
+review with freshly read context. The controller rejects recognizable key
+material and the exact selected credential in request text and model IDs.
+These checks cannot identify every secret. Review attachments before use.
+
+Confirmed permanent deletion clears the
 volume and its local API cache. A crash between those operations can leave
 private response files behind. Inspect the exact sandbox ID and preserve
 evidence before manual cleanup. No guarantee covers backups, exported

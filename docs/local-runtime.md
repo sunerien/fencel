@@ -136,6 +136,13 @@ use the session service. Imported files never start commands automatically.
 
 ## Interactive Claude Code
 
+Check the host in the pinned header, the slot, hexadecimal sandbox ID,
+last known runtime state and profile before entering anything. **Manage
+key** opens the Code reference for this slot. **Network settings** shows
+its revision. **Diagnostics** checks prerequisites. A profile change
+applies to a new sandbox. Real accounts and live model access remain
+unverified. Subscription and OAuth login are unsupported.
+
 1. Build the [assistant image](../runtime/README.md) with Bash. Older
    assistant workspaces can still be inspected and exported. Create a
    new sandbox to start Code.
@@ -162,7 +169,16 @@ use the session service. Imported files never start commands automatically.
    **Claude Code** and select the existing entry. If the screen is incomplete,
    resize or press **Ctrl-L** for a redraw before responding. No input is
    replayed. Use `/exit`, **Cancel process** or **Stop** to end access.
+   Process status and exit codes describe the CLI. Check its visible
+   output for model errors. The session entry remains under **Claude
+   Code** even after compute stops, when only recorded outcomes remain.
    Preview the files before export. A new session needs fresh compute.
+
+Use the input field to compose Chinese text. Preedit text stays in the
+view. **Paste** stages a single line for review, up to 800 UTF-8 bytes.
+Controls and directional overrides are refused. **Ctrl-C** interrupts the
+foreground task. **Cancel process** requests termination and waits for
+the controller. Neither operation refunds charges.
 
 If review fails, check the workspace key, Keychain access and the image ID.
 After a 401, replace an invalid or expired key. For 403, verify model and
@@ -172,6 +188,12 @@ key at the provider and remove its local reference. See [ADR 0008](adr/0008-clau
 for retention and the limits of offline verification.
 
 ## Independent Claude API
+
+The message panel uses a different key from the terminal. Check the host,
+slot, sandbox ID and profile before entering a message. Use **Manage key**
+for the Independent API reference and **Diagnostics** for connection or
+permission failures. The local fixtures verify behavior without provider
+access. Live account, model compatibility and actual charges are unverified.
 
 1. In **Credentials**, choose Studio or Scratch and **Independent API**.
    Use the native Keychain prompt to store a dedicated API key. The
@@ -191,14 +213,25 @@ for retention and the limits of offline verification.
    **Send paid request** sends this snapshot once and can incur charges.
    The token limit does not guarantee a spending limit. No automated
    retries, previous messages or terminal context are included.
-5. **Stop generation** closes the connection. **Detach** or closing the
-   window leaves the bounded request running. Reopen **Claude API** on
-   the same sandbox to check its session ID, request ID, usage, result
-   and partial text. An unknown outcome can still be billable. Check the
-   account before deliberately reviewing and sending a new request.
-6. **Save to workspace** writes the displayed reply as
-   `/workspace/claude-<session-id>.txt` on running compute. It refuses
-   overwrite. Use **Files & export** for a separate reviewed transfer.
+5. **Stop generation** requests cancellation. Wait for a final status.
+   Generation can finish while cancellation is pending. **Detach** or
+   closing the window leaves the bounded request running. Reopen
+   **Claude API** on the same sandbox and choose the original session.
+   Check its session ID, request ID, usage, result and partial text.
+   **Earlier**, **Later** and **Latest** page through long replies.
+   Markdown, HTML and links are inert text.
+6. A lost response may still be billable. Check the account before a
+   retry. **Review retry** appears for an incomplete response while the
+   original draft is available in that view. It reads any selected file
+   again and opens a new preview. Only **Send paid request** authorizes
+   another charge. After detaching, enter a fresh message.
+7. **Export reply** previews one text file from private history. Select
+   a Mac folder and confirm the [reviewed export](workspace-transfers.md#export-and-cancellation).
+   This works after stop or compute removal while the volume is retained.
+   The file contains only the response, including any text the model
+   echoed. Separately, **Save to workspace** creates
+   `/workspace/claude-<session-id>.txt` on running compute without
+   overwriting an existing file.
 
 Local history includes response text in private, unencrypted session
 files. Keep the state directory private. Stopping the sandbox cancels

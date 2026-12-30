@@ -197,6 +197,7 @@ fn canned_outputs_and_model_errors_are_closed_categories() {
         ),
     ] {
         let reply = api::Reply {
+            cancelling: false,
             session: 43,
             model: "CANARY".into(),
             state,

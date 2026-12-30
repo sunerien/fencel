@@ -170,12 +170,23 @@ impl State {
         } = page
         {
             if self.session != Some(*session) {
-                self.out = Stream::default();
+                // Never carry staged keystrokes or a queued mutation to
+                // a different process, even on the same host.
+                self.failed();
                 if self.code {
                     self.out.screen = Some(vt100::Parser::default());
                 }
-                self.err = Stream::default();
                 self.session = Some(*session);
+            }
+            if frame.result.state != Status::Running {
+                self.input.clear();
+                self.payload = None;
+                if !matches!(
+                    self.queued,
+                    Some(Action::Refresh | Action::Execution { op: Op::List, .. })
+                ) {
+                    self.queued = None;
+                }
             }
             // Use the acknowledged guest size, including on a fresh attachment.
             if let (Some(screen), Some((rows, cols))) = (&mut self.out.screen, *size)
@@ -198,7 +209,8 @@ impl State {
     }
 
     fn stage(&mut self, text: String) {
-        self.warning = text.len() > 800 || text.chars().any(char::is_control);
+        self.warning =
+            text.len() > 800 || !text.chars().all(safe) || self.code && api::credential_like(&text);
         if self.warning {
             self.input.clear()
         } else {
@@ -294,8 +306,12 @@ impl State {
                 op = Some(Op::Cancel { session, seq })
             }
         });
-        if self.code && running {
-            ui.text("Choose the temporary key in Claude Code. Review each trust and file prompt. Send text, then Enter.").muted().text_sm();
+        if self.code {
+            ui.text(if running {
+                "Paid Code session · Review trust and file prompts. Use Send, then Enter. Only use the temporary key."
+            } else {
+                "Process status only. Check the terminal for model errors and any partial work."
+            }).muted().text_sm();
         }
         if running && pty {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -316,7 +332,8 @@ impl State {
                     .clicked();
                 if send || enter {
                     if self.input.len() + usize::from(enter) > 800
-                        || self.input.chars().any(char::is_control)
+                        || !self.input.chars().all(safe)
+                        || self.code && api::credential_like(&self.input)
                         || (!enter && self.input.is_empty())
                     {
                         self.warning = true;
@@ -439,7 +456,7 @@ impl State {
                 ))
                 .font_semibold();
                 ui.text("Fresh HOME · Container isolation only · No nested sandbox or host configuration").text_sm();
-                ui.text("Native permissions apply. Only trust projects you have reviewed. Never paste a key.").text_sm();
+                ui.text("Paid access uses the Code key. Workspace tools can send code and results. Never paste a key.").text_sm();
                 if let Some((session, language, hash)) = review {
                     ui.text(format!(
                         "Code key {:02x}{:02x}{:02x}{:02x} · Language {language:?}",
@@ -634,6 +651,120 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     #[test]
+    fn code_composition_and_paste_require_explicit_input_and_follow_the_session() {
+        let (view, server) = UnixDatagram::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut client = Client::new(view).unwrap();
+        let mut ctx = cpui::Context::new(theme());
+        let mut target = cpui::Offscreen::new(800., 640., 1.).unwrap();
+        let session_page = |session, seq| Page::Session {
+            session,
+            pty: true,
+            size: Some((24, 80)),
+            frame: Frame {
+                result: Outcome {
+                    state: Status::Running,
+                    started: 1,
+                    ended: None,
+                    signal: None,
+                    code: None,
+                },
+                seq,
+                out: Chunk::default(),
+                err: Chunk::default(),
+            },
+        };
+        client.terminal.id = 42;
+        client.terminal.code = true;
+        let page = session_page(19, 0);
+        client.terminal.accept(&page);
+        client.state.execution = Some(Ok(page));
+        client.clock = Instant::now();
+        ctx.frame(&mut target, &mut client);
+        click(&mut ctx, &mut target, &mut client, "Terminal input");
+        ctx.input.preedit = "zhong".into();
+        ctx.input.preedit_cursor = Some((0, 5));
+        assert!(ctx.frame(&mut target, &mut client).ime);
+        assert!(client.terminal.input.is_empty() && !client.pending);
+        ctx.input.preedit.clear();
+        ctx.input.preedit_cursor = None;
+        ctx.input.text.push_str("中文");
+        ctx.frame(&mut target, &mut client);
+        assert_eq!(client.terminal.input, "中文");
+        assert!(!client.pending);
+        click(&mut ctx, &mut target, &mut client, "Send");
+        let q = ipc::receive::<Request>(&server).unwrap();
+        assert_eq!(
+            q.action,
+            Action::Execution {
+                id: 42,
+                op: Op::Input {
+                    session: 19,
+                    seq: 1
+                }
+            }
+        );
+        assert!(matches!(q.payload,Some(Payload::Input(s)) if s=="中文"));
+        ipc::send(
+            &server,
+            &Snapshot {
+                request: q.request,
+                done: true,
+                execution: Some(Ok(session_page(19, 1))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ctx.frame(&mut target, &mut client);
+        click(&mut ctx, &mut target, &mut client, "Ctrl-C");
+        let q = ipc::receive::<Request>(&server).unwrap();
+        assert_eq!(
+            q.action,
+            Action::Execution {
+                id: 42,
+                op: Op::Input {
+                    session: 19,
+                    seq: 2
+                }
+            }
+        );
+        assert!(matches!(q.payload,Some(Payload::Input(s)) if s=="\x03"));
+        ipc::send(
+            &server,
+            &Snapshot {
+                request: q.request,
+                done: true,
+                execution: Some(Ok(session_page(19, 2))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ctx.frame(&mut target, &mut client);
+        click(&mut ctx, &mut target, &mut client, "120 × 36");
+        let q = ipc::receive::<Request>(&server).unwrap();
+        assert_eq!(
+            q.action,
+            Action::Execution {
+                id: 42,
+                op: Op::Resize {
+                    session: 19,
+                    seq: 3,
+                    rows: 36,
+                    cols: 120
+                }
+            }
+        );
+        assert!(q.payload.is_none());
+        client.terminal.stage("paste\u{202e}txt".into());
+        assert!(client.terminal.warning && client.terminal.input.is_empty());
+        client.terminal.stage("粘贴".into());
+        client.terminal.accept(&session_page(21, 0));
+        assert!(client.terminal.input.is_empty());
+    }
+
+    #[test]
     fn failed_poll_preserves_target_and_discards_queued_input() {
         let (view, server) = UnixDatagram::pair().unwrap();
         let mut client = Client::new(view).unwrap();
@@ -743,6 +874,13 @@ mod tests {
         click(&mut ctx, &mut target, &mut client, "Open shell");
         let req = ipc::receive::<Request>(&server).unwrap();
         assert!(matches!(req.payload,Some(Payload::Start(s)) if s.pty&&s.argv==["/bin/sh","-i"]));
+        let Action::Execution {
+            op: Op::Start { session },
+            ..
+        } = req.action
+        else {
+            panic!()
+        };
         let reply = |request, seq, out| {
             let frame = Frame {
                 result: Outcome {
@@ -762,7 +900,7 @@ mod tests {
                     request,
                     done: true,
                     execution: Some(Ok(Page::Session {
-                        session: 8,
+                        session,
                         size: None,
                         pty: true,
                         frame,
@@ -778,12 +916,12 @@ mod tests {
                 poll.action,
                 Action::Execution {
                     op: Op::Read {
-                        session: 8,
+                        session: actual,
                         out: 6,
                         err: 0
                     },
                     ..
-                }
+                } if actual==session
             ));
             assert!(poll.payload.is_none());
             reply(
@@ -841,9 +979,9 @@ mod tests {
         assert!(matches!(
             req.action,
             Action::Execution {
-                op: Op::Input { session: 8, seq: 5 },
+                op: Op::Input { session: actual, seq: 5 },
                 ..
-            }
+            } if actual==session
         ));
         reply(req.request, 5, output());
         ctx.frame(&mut target, &mut client);

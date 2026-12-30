@@ -8,6 +8,10 @@ pub(super) struct View {
     session: u64,
     text: String,
     invalid: bool,
+    approved: Option<u64>,
+    cancelling: bool,
+    stop_after_read: Option<u64>,
+    section: Option<usize>,
 }
 
 impl Default for View {
@@ -17,6 +21,10 @@ impl Default for View {
             session: 0,
             text: String::new(),
             invalid: false,
+            approved: None,
+            cancelling: false,
+            stop_after_read: None,
+            section: None,
             draft: Draft {
                 tokens: 512,
                 seconds: 60,
@@ -54,10 +62,40 @@ fn count(n: Option<u32>) -> String {
 }
 
 impl View {
+    /// Keep a retry draft only while inspecting the submission that used
+    /// it. History stores responses, never prompts or approval tokens.
+    pub fn begin(&mut self, id: u64, op: Op) {
+        if self.id != id {
+            *self = Self {
+                id,
+                ..Default::default()
+            };
+        }
+        self.stop_after_read = None;
+        match op {
+            Op::Send { token } => self.approved = Some(token),
+            Op::Review => self.approved = None,
+            Op::Cancel { .. } => self.cancelling = true,
+            _ => {}
+        }
+    }
+
+    fn forget_draft(&mut self) {
+        self.approved = None;
+        self.draft = Self::default().draft;
+    }
+
     pub fn accept(&mut self, page: &Page) -> Result<(), Code> {
         self.invalid = false;
+        self.cancelling = false;
         if let Page::Reply(r) = page {
+            self.cancelling = r.cancelling;
+            if self.approved != Some(r.session) || matches!(r.state, State::Complete | State::Empty)
+            {
+                self.forget_draft();
+            }
             if self.session != r.session || r.offset == 0 {
+                self.section = None;
                 self.session = r.session;
                 self.text.clear();
             }
@@ -69,13 +107,21 @@ impl View {
             }
             self.text.push_str(&r.text);
         } else {
+            if self.approved.is_some() {
+                self.forget_draft();
+            }
             self.text.clear();
+            self.section = None;
             self.session = 0;
         }
         Ok(())
     }
 
     fn compose(&mut self, ui: &mut Ui<'_>) -> Option<Op> {
+        ui.text(
+            "Ready for input · Sending costs money. Review the message and optional file first.",
+        )
+        .text_sm();
         let d = &mut self.draft;
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.text_input(&mut d.model)
@@ -122,17 +168,70 @@ impl View {
         ui.text("Only your message and the selected file will be sent. Keep secrets out.")
             .text_sm()
             .muted();
-        if ui.button("Review message").clicked() {
+        if ui.button("Review message").primary().clicked() {
             self.invalid = d.validate().is_err();
             if !self.invalid {
                 return Some(Op::Review);
             }
         }
         if self.invalid {
-            ui.text("Check model ID, message and file name. Keep the draft under 900 bytes.")
-                .text_sm();
+            ui.text(
+                "Check model ID, message and file name. Remove secrets and stay under 900 bytes.",
+            )
+            .text_sm();
         }
         None
+    }
+
+    fn response(&mut self, ui: &mut Ui<'_>) {
+        // Bound layout even for a large unbroken string or thousands of
+        // line breaks. Follow the newest fragment until the user pages back.
+        let mut parts = Vec::new();
+        let mut text = self.text.as_str();
+        while !text.is_empty() {
+            let end = text.floor_char_boundary(text.len().min(2048));
+            let end = text[..end]
+                .match_indices('\n')
+                .nth(31)
+                .map_or(end, |(i, _)| i + 1);
+            parts.push(&text[..end]);
+            text = &text[end..];
+        }
+        let last = parts.len() - 1;
+        let i = self.section.unwrap_or(last).min(last);
+        if last > 0 {
+            ui.row().gap(8).items_center().children(|ui| {
+                if ui
+                    .button("Earlier")
+                    .outline()
+                    .small()
+                    .disabled(i == 0)
+                    .clicked()
+                {
+                    self.section = Some(i.saturating_sub(1))
+                }
+                ui.text(format!("{} of {}", i + 1, last + 1)).text_sm();
+                if ui
+                    .button("Later")
+                    .outline()
+                    .small()
+                    .disabled(i == last)
+                    .clicked()
+                {
+                    self.section = Some(i + 1);
+                }
+                if ui.button("Latest").outline().small().clicked() {
+                    self.section = None
+                }
+            });
+        }
+        ui.column()
+            .w_fill()
+            .bg(Color::hex(0xffffff))
+            .p(12)
+            .children(|ui| {
+                ui.text(parts[i]);
+            });
     }
 
     pub fn panel(
@@ -141,7 +240,8 @@ impl View {
         page: &Result<Page, Fault>,
         pending: bool,
         elapsed: Duration,
-        disconnected: bool,
+        running: bool,
+        polling: bool,
     ) -> Option<Action> {
         let id = self.id;
         let action = |op| Action::Api { id, op };
@@ -156,10 +256,6 @@ impl View {
                 choice = Some(Action::Refresh)
             }
         });
-        if disconnected {
-            ui.text("Connection lost. Check Sessions before sending another paid message.");
-            return choice;
-        }
         if pending && !matches!(page, Ok(Page::Reply(_))) {
             ui.text("Waiting for the controller…");
             return None;
@@ -170,7 +266,9 @@ impl View {
                     Fault::Denied => "Check the original sandbox and its Claude API profile.",
                     Fault::Key => "Unlock Keychain or add the Independent API key in Credentials.",
                     Fault::File => "Check file type, size, permissions or an existing destination.",
-                    Fault::Invalid => "Invalid message, content limit or response data.",
+                    Fault::Invalid => {
+                        "Check the content limit and remove credentials from the message or file."
+                    }
                     Fault::Stale => "Review expired or the credential changed. Review again.",
                     Fault::Busy => "One active request and eight saved sessions per sandbox.",
                     Fault::Unavailable => {
@@ -189,6 +287,15 @@ impl View {
                 ))
                 .text_sm()
                 .muted();
+                if !*running {
+                    ui.text("Sandbox offline · Open a saved response to export it from this Mac.")
+                        .text_sm();
+                } else if history.iter().any(|(_, s)| *s == State::Streaming) {
+                    ui.text(
+                        "A request is active. Open its session to follow it or stop generation.",
+                    )
+                    .text_sm();
+                }
                 if *running
                     && history.len() < 8
                     && !history.iter().any(|(_, s)| *s == State::Streaming)
@@ -249,7 +356,7 @@ impl View {
                     if ui.button("Back to edit").outline().clicked() {
                         choice = Some(action(Op::Open))
                     }
-                    if ui.button("Send paid request").clicked() {
+                    if ui.button("Send paid request").primary().clicked() {
                         choice = Some(action(Op::Send { token: *token }))
                     }
                 });
@@ -257,12 +364,27 @@ impl View {
             Ok(Page::Reply(r)) => {
                 let session = r.session;
                 let streaming = r.state == State::Streaming;
+                // A stop click may land between a read request and its reply.
+                // A final result wins. Only a matching live reply can be cancelled.
+                if !pending
+                    && self.stop_after_read.take() == Some(session)
+                    && streaming
+                    && !self.cancelling
+                {
+                    return Some(action(Op::Cancel { session }));
+                }
+                let stopping = self.cancelling || self.stop_after_read == Some(session);
                 let incomplete =
                     !matches!(r.state, State::Streaming | State::Complete | State::Empty);
                 ui.text(format!("{session:016x} · {}", r.model))
                     .mono()
                     .text_sm();
-                ui.text(status(r.state)).font_semibold();
+                ui.text(if stopping && streaming {
+                    "Cancelling · Awaiting confirmation"
+                } else {
+                    status(r.state)
+                })
+                .font_semibold();
                 if incomplete {
                     ui.text("Incomplete · Partial output only. No automatic retry.")
                         .text_sm();
@@ -281,26 +403,45 @@ impl View {
                         .mono()
                         .text_sm();
                 }
-                if !pending && streaming && ui.button("Stop generation").outline().clicked() {
-                    choice = Some(action(Op::Cancel { session }))
+                if r.state == State::Disconnected {
+                    ui.text("Billing outcome unknown. Check the account before another request.")
+                        .text_sm();
+                }
+                if (!pending || polling)
+                    && streaming
+                    && !stopping
+                    && ui.button("Stop generation").outline().clicked()
+                {
+                    if pending {
+                        self.stop_after_read = Some(session);
+                    } else {
+                        choice = Some(action(Op::Cancel { session }))
+                    }
                 }
                 let more = self.text.len() < r.size as usize;
-                if !pending
-                    && !streaming
-                    && !more
-                    && !self.text.is_empty()
-                    && ui.button("Save to workspace").outline().clicked()
-                {
-                    choice = Some(action(Op::Save { session }))
+                if !pending && !streaming && !more {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        if !self.text.is_empty() {
+                            if ui.button("Export reply").outline().clicked() {
+                                choice = Some(Action::Files {
+                                    op: Files::Reply { id, session },
+                                });
+                            }
+                            if running && ui.button("Save to workspace").outline().clicked() {
+                                choice = Some(action(Op::Save { session }))
+                            }
+                        }
+                        if incomplete
+                            && running
+                            && self.approved == Some(session)
+                            && ui.button("Review retry").outline().clicked()
+                        {
+                            choice = Some(action(Op::Review))
+                        }
+                    });
                 }
                 if !self.text.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .bg(Color::hex(0xffffff))
-                        .p(12)
-                        .children(|ui| {
-                            ui.text(&self.text);
-                        });
+                    self.response(ui);
                 }
                 if !pending
                     && choice.is_none()

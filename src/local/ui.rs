@@ -149,10 +149,12 @@ impl Snapshot {
                     phase: r.phase,
                     profile: r.profile,
                     gateway: if r.phase == Phase::Running
-                        || book
-                            .profile(r.profile)
-                            .is_ok_and(|p| p.egress == network::Egress::MessagesV1)
-                    {
+                        || book.profile(r.profile).is_ok_and(|p| {
+                            matches!(
+                                p.egress,
+                                network::Egress::MessagesV1 | network::Egress::CodeV1
+                            )
+                        }) {
                         book.profile(r.profile)
                             .map(|p| p.egress)
                             .unwrap_or_default()
@@ -745,7 +747,7 @@ impl Client {
             after: self.state.seq,
             action,
             message: if let Action::Api { id, op } = action {
-                self.messages.id = id;
+                self.messages.begin(id, op);
                 (op == api::Op::Review).then(|| self.messages.draft.clone())
             } else {
                 None
@@ -833,6 +835,10 @@ impl Client {
             }
             self.pending = !msg.done;
             if let Some(Ok(page)) = &msg.execution {
+                if !matches!(self.nav.request,Some(Action::Execution{id,op}) if id==self.terminal.id && page.answers(op))
+                {
+                    return Err(Code::InvalidState);
+                }
                 self.terminal.accept(page);
             } else if msg.execution.is_some() {
                 self.terminal.failed();
@@ -840,6 +846,10 @@ impl Client {
                 self.terminal = terminal::State::default();
             }
             if let Some(Ok(page)) = &msg.api {
+                if !matches!(self.nav.request,Some(Action::Api{id,op}) if id==self.messages.id && page.answers(op))
+                {
+                    return Err(Code::InvalidState);
+                }
                 self.messages.accept(page)?;
             } else if msg.api.is_none() {
                 self.messages = messages::View::default();
@@ -954,13 +964,37 @@ impl Client {
             }
             return action;
         }
+        if let Some(action) = self.session_context(ui) {
+            return Some(action);
+        }
+        if self.pending
+            && matches!(
+                self.nav.request,
+                Some(Action::Execution {
+                    op: execution::Op::Cancel { .. },
+                    ..
+                })
+            )
+        {
+            ui.heading("Cancelling process · Awaiting confirmation");
+            return None;
+        }
         if let Some(page) = &self.state.api {
             let action = self.messages.panel(
                 ui,
                 page,
                 self.pending,
                 self.clock.elapsed(),
-                self.state.error.is_some(),
+                self.nav
+                    .selected()
+                    .is_some_and(|r| r.id == self.messages.id && r.phase == Phase::Running),
+                matches!(
+                    self.nav.request,
+                    Some(Action::Api {
+                        op: api::Op::Read { .. },
+                        ..
+                    })
+                ),
             );
             if action == Some(Action::Refresh) {
                 self.nav.api = None;
@@ -1164,6 +1198,8 @@ fn files_panel(ui: &mut Ui<'_>, page: &Page) -> Option<Action> {
                 "Transfer complete"
             } else if page.import {
                 "Import preview"
+            } else if page.reply {
+                "Export private reply"
             } else {
                 "Workspace files"
             });
@@ -1215,6 +1251,13 @@ fn files_panel(ui: &mut Ui<'_>, page: &Page) -> Option<Action> {
             "This Mac · {}   →   Linux · /workspace/project",
             page.folder
         ));
+    } else if page.reply {
+        ui.text("Private Mac history · Reply text only · No prompt or workspace files");
+        if page.folder.is_empty() {
+            ui.text("Choose a folder on this Mac");
+        } else {
+            ui.text(format!("This Mac · {}/{}", page.folder, page.target));
+        }
     } else if page.folder.is_empty() {
         ui.text("Linux · /workspace   →   This Mac · Choose a folder");
     } else {
@@ -1354,7 +1397,7 @@ fn transfer_reply<E: Engine>(
     };
     let trace = Trace::new(req.context, req.request);
     let id = match op {
-        Files::Import { id, .. } | Files::Browse { id, .. } => Some(id),
+        Files::Import { id, .. } | Files::Browse { id, .. } | Files::Reply { id, .. } => Some(id),
         _ => run.review.as_ref().map(|r| r.id),
     };
     let page = run.files(op, &mut pulse, Grant::pick);

@@ -74,6 +74,7 @@ impl Record {
                 session: meta.session,
                 model: meta.model,
                 state: State::Streaming,
+                cancelling: false,
                 request: String::new(),
                 input: None,
                 output: None,
@@ -152,6 +153,7 @@ impl Record {
                 _ => State::Disconnected,
             };
         }
+        reply.cancelling = active && flag == b"1" && reply.state == State::Streaming;
         reply.size = reply.text.len() as u32;
         record.file = Some(file);
         Ok(record)
