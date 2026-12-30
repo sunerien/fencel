@@ -399,6 +399,9 @@ def serve(listener, jobs, streams, lease):
                 else:
                     streams.add(conn.dup())
                     response = {"active": True}
+            elif req == {"op": "desktop-input"}:
+                lease.last_active = boot_time()
+                response = {"active": True}
             elif req == {"op": "resources"}:
                 response = dict(ttl=ttl, idle=idle, jobs=active, streams=len(streams), **limits())
             else:

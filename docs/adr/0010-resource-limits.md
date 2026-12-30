@@ -3,8 +3,7 @@
 Proposed for [#16](https://github.com/sunerien/fencel/issues/16). This extends
 the [execution service](0006-local-execution.md), [file workflow](../workspace-transfers.md)
 and [SSH adapter](0009-ssh-hosts.md). The default simulated GUI is unchanged.
-The merged lifecycle, file and command interfaces cover this work. Remaining
-desktop work in #7 is independent.
+The merged lifecycle, file and command interfaces cover this work. The [desktop](0014-private-desktop.md) uses the same resource limits.
 
 ## Decision
 
@@ -45,7 +44,9 @@ targets cannot establish current limits.
   output while reclaiming unused compute before the lifetime cap. A running
   command, PTY, Code session or API lifetime connection keeps the service
   active. The response worker holds that connection even between chunks.
-  Polling, file previews and an open GUI do not renew idle time.
+  A complete desktop key or pointer event refreshes activity, coalesced
+  to once per second. Frame refreshes, polling, file previews and an open
+  GUI do not renew idle time.
 - Each command has a separate 1–600 second monotonic timeout. The absolute
   lease can interrupt a command or stream earlier. Check for partial writes
   before resuming. Expiry ends the guest and preserves its volume.

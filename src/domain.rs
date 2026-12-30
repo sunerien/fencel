@@ -323,6 +323,8 @@ pub enum Template {
     #[default]
     Dev,
     Assistant,
+    #[cfg(feature = "local-runtime")]
+    Desktop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +356,8 @@ pub struct Tool {
 struct Digests {
     dev: String,
     assistant: String,
+    #[cfg(feature = "local-runtime")]
+    desktop: String,
 }
 
 pub static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
@@ -367,6 +371,8 @@ impl Template {
         match self {
             Self::Dev => &CATALOG.local.dev,
             Self::Assistant => &CATALOG.local.assistant,
+            #[cfg(feature = "local-runtime")]
+            Self::Desktop => &CATALOG.local.desktop,
         }
     }
     pub fn supported(self, arch: &str) -> bool {
@@ -376,12 +382,16 @@ impl Template {
         match self {
             Self::Dev => "dev",
             Self::Assistant => "assistant",
+            #[cfg(feature = "local-runtime")]
+            Self::Desktop => "desktop",
         }
     }
     pub fn digest(self) -> &'static str {
         match self {
             Self::Dev => &CATALOG.digests.dev,
             Self::Assistant => &CATALOG.digests.assistant,
+            #[cfg(feature = "local-runtime")]
+            Self::Desktop => &CATALOG.digests.desktop,
         }
     }
 }

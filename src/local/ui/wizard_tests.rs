@@ -319,3 +319,49 @@ fn preview_distinguishes_skipped_entries_and_retains_the_source_name() {
     assert!(visible(&d.ctx, "Choose folder"));
     assert!(d.run.book.items.is_empty());
 }
+
+#[test]
+fn desktop_template_opens_a_separate_read_only_view_only_while_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    let (controller, socket) = UnixDatagram::pair().unwrap();
+    controller
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut client = Client::new(socket).unwrap();
+    client.grant = 47;
+    let mut last = 0;
+    let mut ctx = Context::new(theme());
+    let mut screen = Offscreen::new(800., 640., 1.).unwrap();
+    macro_rules! reply {
+        () => {{
+            serve(&controller, &mut run, 47, &mut last).unwrap();
+            ctx.frame(&mut screen, &mut client);
+        }};
+    }
+    macro_rules! press {
+        ($label:expr) => {{
+            assert!(visible(&ctx, $label), "missing {}", $label);
+            click(&mut ctx, &mut screen, &mut client, $label);
+        }};
+    }
+    client.send(Action::Refresh).unwrap();
+    reply!();
+    press!("Desktop");
+    press!("Review sandbox");
+    reply!();
+    assert!(visible(&ctx, "Studio · Desktop"));
+    press!("Create sandbox");
+    reply!();
+    assert!(visible(&ctx, "Read only"));
+    press!("Open desktop");
+    assert_eq!(
+        client.nav.request,
+        Some(Action::Desktop {
+            id: run.book.items[0].id
+        })
+    );
+    reply!();
+    assert_eq!(run.book.items[0].phase, Phase::Running);
+    assert!(client.state.error.is_some());
+}

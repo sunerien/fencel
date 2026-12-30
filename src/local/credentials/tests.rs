@@ -752,3 +752,31 @@ fn proxy_edits_reject_changes_while_the_secure_dialog_is_open() {
         }
     }
 }
+
+#[test]
+fn desktop_never_receives_an_offline_key_even_without_a_command_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Runtime::open(&dir.path().join("state"), Fake::default()).unwrap();
+    run.apply(Action::Create {
+        id: 71,
+        profile: 0,
+        name: Workspace::Studio,
+        template: Template::Desktop,
+    })
+    .unwrap();
+    let vault = Memory::default();
+    vault
+        .put("test", b"synthetic-key-for-a-test", false)
+        .unwrap();
+    let page = op(&mut run, &vault, slot(), Op::Show, None).unwrap();
+    assert_eq!(page.affected.len(), 1);
+    assert!(!page.affected[0].eligible);
+    let check = Op::Review {
+        change: Change::Check { id: 71 },
+    };
+    assert!(matches!(
+        op(&mut run, &vault, slot(), check, None),
+        Err(Fault::Denied)
+    ));
+    assert!(run.credential_review.is_none());
+}

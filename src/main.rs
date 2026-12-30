@@ -31,6 +31,8 @@ fn main() -> ExitCode {
         Some(arg) if arg == "--local" => return local::ui::launch(),
         #[cfg(feature = "local-runtime")]
         Some(arg) if arg == "--local-view" => return local::ui::view(),
+        #[cfg(feature = "local-runtime")]
+        Some(arg) if arg == "--desktop-view" => return local::desktop::view(),
         Some(arg) if arg == "--view" => ipc::Client::inherited(),
         Some(_) => return ExitCode::FAILURE,
         None => match launch() {

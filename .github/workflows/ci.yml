@@ -104,3 +104,15 @@ jobs:
             target/runtime-dev/build.json
             target/runtime-dev/scan.json
             target/runtime-dev/sbom.cdx.json
+      - name: Build, exercise and scan the offline Linux desktop
+        run: python3 -I -B runtime/image.py desktop target/runtime-desktop --prefetch-base
+      - name: Retain the desktop build record, notices, vulnerability report and SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux-arm64
+          if-no-files-found: error
+          path: |
+            target/runtime-desktop/build.json
+            target/runtime-desktop/scan.json
+            target/runtime-desktop/sbom.cdx.json
+            target/runtime-desktop/desktop-notices.md

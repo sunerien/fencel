@@ -556,7 +556,7 @@ impl<E: Engine> Runtime<E> {
             };
             if !stale {
                 let t = Instant::now();
-                if let Some(d) = self.engine.diagnostic_engine() {
+                if let Some(d) = self.engine.docker_engine() {
                     if let Err(e) = d.diagnose(&mut c, workspace, &mut poll)
                         && !poll()
                     {

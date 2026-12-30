@@ -732,6 +732,20 @@ impl Client {
             }
             return action;
         }
+        if row.template == Template::Desktop
+            && row.phase == Phase::Running
+            && self.targets.active == 0
+        {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                if ui.button("Open desktop").primary().clicked() {
+                    action = Some(Action::Desktop { id })
+                }
+                ui.text("Read only").font_semibold();
+                ui.text("Separate input approval · No clipboard or file sharing")
+                    .muted()
+                    .text_sm();
+            });
+        }
         ui.text("Switching tabs or closing the window leaves tasks running. Cancel a task in its session.").muted();
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
