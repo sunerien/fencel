@@ -103,6 +103,8 @@ fn restart_never_replays_start_or_purges_files() {
 
 #[derive(Default)]
 pub(super) struct Fake {
+    #[cfg(feature = "local-runtime")]
+    pub(super) workspace: Option<std::path::PathBuf>,
     pub(super) allocation_error: Option<Code>,
     #[cfg(feature = "local-runtime")]
     pub(super) measured_jobs: Option<Vec<u64>>,
@@ -126,6 +128,17 @@ pub(super) struct Fake {
     isolation_failed: bool,
 }
 impl Engine for Fake {
+    #[cfg(feature = "local-runtime")]
+    fn transfer(
+        &self,
+        _: &Resource,
+        write: bool,
+        option: &str,
+    ) -> Result<std::process::Command, Code> {
+        transfer::Grant::open(self.workspace.clone().ok_or(Code::Denied)?)
+            .and_then(|grant| grant.command(write, option))
+            .map_err(|_| Code::Denied)
+    }
     #[cfg(feature = "local-runtime")]
     fn endpoint_epoch(&self) -> Result<String, Code> {
         Ok(self.epoch.to_string())

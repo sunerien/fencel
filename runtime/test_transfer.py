@@ -11,6 +11,9 @@ from unittest.mock import patch
 import transfer as t
 
 
+STAGE = ".fencel-stage-" + "1" * 16 + "-" + "0" * 32
+
+
 class Transfers(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -33,7 +36,7 @@ class Transfers(unittest.TestCase):
         if confirm:
             stream.write(b"commit\n")
         stream.seek(0)
-        t.publish(self.root, "result", stream, lambda _: None)
+        t.publish(self.root, "result", stream, lambda _: None, stage=STAGE)
 
     def test_immutable_unicode_snapshot_and_filters(self):
         for path in [
@@ -103,8 +106,20 @@ class Transfers(unittest.TestCase):
             p.unlink()
         p.write_text("private")
         p.chmod(0)
-        with self.assertRaises(t.Rejected):
+        with self.assertRaises(t.Rejected) as denied:
             self.scan()
+        self.assertEqual(t.failure(denied.exception), "permission")
+
+    def test_missing_and_changing_sources_have_distinct_recovery_from_access_denied(self):
+        self.assertEqual(t.failure(FileNotFoundError("private name")), "changed")
+        self.assertEqual(t.failure(PermissionError("private name")), "permission")
+        path = self.repo / "readme"
+        path.write_text("first")
+        before = path.stat()
+        path.write_text("another")
+        with self.assertRaises(t.Rejected) as changed:
+            t.contents(self.root, path.name, before)
+        self.assertEqual(t.failure(changed.exception), "changed")
 
     def test_invalid_paths_and_entry_types_never_write(self):
         for path in [
@@ -154,6 +169,17 @@ class Transfers(unittest.TestCase):
         (moved / "large").write_bytes(b"a" * (t.FILE_LIMIT + 1))
         self.assertTrue(self.scan()[0]["skip"])
 
+    def test_staging_names_are_operation_bound_and_never_reused(self):
+        for name in ("../escape", self.repo.name, STAGE + "/x", STAGE + "\n"):
+            with self.assertRaises(t.Rejected):
+                t.publish(self.root, "result", io.BytesIO(), print, stage=name)
+        prior = self.repo / STAGE
+        prior.mkdir()
+        (prior / "keep").write_text("not this operation")
+        with self.assertRaises(FileExistsError):
+            self.publish([{"path": "artifact", "data": "eA==", "executable": False}])
+        self.assertEqual((prior / "keep").read_text(), "not this operation")
+
     def test_stage_replacement_blocks_publication(self):
         row = {"path": "artifact", "data": "eA==", "executable": False}
         for kind in ["replace", "change"]:
@@ -168,7 +194,7 @@ class Transfers(unittest.TestCase):
                     (staging / "artifact").write_bytes(b"y")
 
             with self.assertRaises(t.Rejected):
-                t.publish(self.root, "result", stream, tamper)
+                t.publish(self.root, "result", stream, tamper, stage=STAGE)
             self.assertFalse((self.repo / "result").exists())
             for staging in self.repo.glob(".fencel-stage-*"):
                 (staging / "artifact").unlink()
@@ -190,7 +216,7 @@ class Transfers(unittest.TestCase):
     def test_disk_full_before_publish_is_recoverable(self):
         for code in (errno.ENOSPC, errno.EDQUOT):
             self.assertEqual(t.failure(OSError(code, "private path")), "diskFull")
-        self.assertEqual(t.failure(OSError(errno.EPERM, "private path")), "rejected")
+        self.assertEqual(t.failure(OSError(errno.EPERM, "private path")), "permission")
         (self.repo / "prior").write_text("safe")
         rows = self.scan()
         with patch.object(t, "write_entry", side_effect=OSError(errno.ENOSPC, "full")):

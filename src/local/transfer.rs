@@ -1,6 +1,9 @@
 //! File grants never cross the view channel. Only the reviewed snapshot can be committed.
+mod browser;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+pub(super) use browser::Change;
+use browser::Cursor;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use std::{
     fs::File,
@@ -23,6 +26,10 @@ pub(super) enum Files {
     Browse { id: u64, hidden: bool },
     Reply { id: u64, session: u64 },
     Select { token: u64, index: usize },
+    Enter { token: u64 },
+    Parent { token: u64 },
+    Narrow { token: u64 },
+    Refresh { token: u64 },
     Destination { token: u64 },
     Commit { token: u64, save_copy: bool },
     Cancel,
@@ -31,6 +38,8 @@ pub(super) enum Files {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Failure {
     Rejected,
+    Permission,
+    Changed,
     Conflict,
     Cancelled,
     Unavailable,
@@ -55,12 +64,17 @@ impl Grant {
             return Err(Failure::Rejected);
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut dir = openat(CWD, "/", flags, Mode::empty()).map_err(|_| Failure::Rejected)?;
+        let denied = |error: rustix::io::Errno| match error {
+            rustix::io::Errno::ACCESS | rustix::io::Errno::PERM => Failure::Permission,
+            rustix::io::Errno::NOENT => Failure::Changed,
+            _ => Failure::Rejected,
+        };
+        let mut dir = openat(CWD, "/", flags, Mode::empty()).map_err(denied)?;
         for part in path.components().skip(1) {
             let Component::Normal(name) = part else {
                 return Err(Failure::Rejected);
             };
-            dir = openat(&dir, name, flags, Mode::empty()).map_err(|_| Failure::Rejected)?;
+            dir = openat(&dir, name, flags, Mode::empty()).map_err(denied)?;
         }
         Ok(Self {
             path,
@@ -89,7 +103,7 @@ impl Grant {
         let path: String = serde_json::from_slice(&result.stdout).map_err(|_| Failure::Rejected)?;
         Self::open(PathBuf::from(path.trim_end_matches('/')))
     }
-    fn command(&self, write: bool, option: &str) -> TransferResult<Command> {
+    pub(super) fn command(&self, write: bool, option: &str) -> TransferResult<Command> {
         let before = self.directory.metadata().map_err(|_| Failure::Rejected)?;
         let current = Self::open(self.path.clone())?
             .directory
@@ -119,7 +133,7 @@ impl Grant {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Item {
     path: String,
@@ -133,17 +147,16 @@ struct Item {
     skip: Option<String>,
 }
 
+fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}'|'\u{feff}')
+}
+
 fn plain(value: &str, limit: usize) -> String {
     value
         .chars()
         .take(limit)
-        .map(|c| {
-            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if unsafe_character(c) { ' ' } else { c })
         .collect()
 }
 
@@ -153,9 +166,56 @@ impl Item {
             data.len() / 4 * 3 - data.bytes().rev().take_while(|&b| b == b'=').count()
         })
     }
+    fn validate(&self, seen: &mut std::collections::HashMap<String, bool>) -> TransferResult<()> {
+        let parts = self.path.split('/');
+        if self.path.len() > 384
+            || parts.clone().count() > 21
+            || parts.clone().any(|name| {
+                name.is_empty()
+                    || name.len() > 255
+                    || name.ends_with([' ', '.'])
+                    || name.contains(['\\', ':'])
+                    || plain(name, 255) != name
+            })
+            || self
+                .path
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| seen.get(parent) != Some(&true))
+            || seen
+                .insert(self.path.clone(), self.directory == Some(true))
+                .is_some()
+        {
+            return Err(Failure::Rejected);
+        }
+        match (
+            &self.data,
+            self.executable,
+            self.directory,
+            self.skip.as_deref(),
+        ) {
+            (None, None, Some(true), None) if parts.count() <= 20 => Ok(()),
+            (
+                None,
+                None,
+                None,
+                Some("protected" | "oversized" | "private key" | "hidden" | "ignored"),
+            ) => Ok(()),
+            (Some(data), Some(_), None, None)
+                if STANDARD
+                    .decode(data)
+                    .is_ok_and(|b| b.len() <= 2 * 1024 * 1024) =>
+            {
+                Ok(())
+            }
+            _ => Err(Failure::Rejected),
+        }
+    }
     fn text(&self) -> String {
         if let Some(reason) = &self.skip {
-            return format!("Skipped · {}", plain(reason, 24));
+            return match reason.as_str() {
+                "oversized" => "Skipped · Larger than 2 MiB".into(),
+                _ => format!("Skipped · {}", plain(reason, 24)),
+            };
         }
         let Some(data) = &self.data else {
             return "Directory".into();
@@ -163,16 +223,41 @@ impl Item {
         let Ok(bytes) = STANDARD.decode(data) else {
             return "Invalid file".into();
         };
-        if bytes.contains(&0) {
+        if bytes.is_empty() {
+            return "Empty file".into();
+        }
+        if bytes
+            .iter()
+            .any(|&b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t' | b'\r'))
+        {
             return "Binary file".into();
         }
-        std::str::from_utf8(&bytes).map_or_else(|_| "Binary file".into(), |s| plain(s, 160))
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return "Unknown encoding · No UTF-8 preview".into();
+        };
+        let mut preview = String::new();
+        let mut lines = 1;
+        for c in text.chars() {
+            if c == '\n' {
+                lines += 1;
+            }
+            if lines > 8 || preview.len() + c.len_utf8() > 320 {
+                preview.push_str("\n… Preview truncated");
+                break;
+            }
+            if c == '\n' || !unsafe_character(c) {
+                preview.push(c)
+            } else {
+                preview.push(' ')
+            }
+        }
+        preview
     }
 }
 
 fn worker(
     mut cmd: Command,
-    items: Option<&[Item]>,
+    items: Option<Vec<&Item>>,
     pulse: &mut Pulse,
 ) -> TransferResult<Vec<Item>> {
     let mut child = cmd
@@ -185,6 +270,7 @@ fn worker(
     let output = child.stdout.take().ok_or(Failure::Unavailable)?;
     // Stream to the helper while draining its bounded progress channel. EOF
     // before the final commit line means the staged tree must be discarded.
+    let writing = items.is_some();
     let mut released = false;
     let result = std::thread::scope(|scope| {
         let writer = scope.spawn(move || -> std::io::Result<_> {
@@ -200,6 +286,7 @@ fn worker(
         let mut writer = Some(writer);
         let mut output = BufReader::new(output);
         let mut rows = Vec::new();
+        let mut seen = std::collections::HashMap::new();
         let mut total = 0;
         let mut abort = None;
         loop {
@@ -220,11 +307,13 @@ fn worker(
                 return Err(abort.unwrap_or(match err {
                     "conflict" => Failure::Conflict,
                     "diskFull" => Failure::DiskFull,
+                    "changed" => Failure::Changed,
+                    "permission" => Failure::Permission,
                     "unknown" => Failure::UnknownOutcome,
                     _ => Failure::Rejected,
                 }));
             }
-            if items.is_some() {
+            if writing {
                 let count = msg["progress"]
                     .as_u64()
                     .or_else(|| msg["ready"].as_u64())
@@ -248,15 +337,10 @@ fn worker(
                 }
             } else {
                 let row: Item = serde_json::from_value(msg).map_err(|_| Failure::Rejected)?;
-                if rows.len() >= 2048
-                    || row.path.len() > 384
-                    || row
-                        .data
-                        .as_ref()
-                        .is_some_and(|s| STANDARD.decode(s).is_err())
-                {
+                if rows.len() >= 2048 {
                     return Err(Failure::Rejected);
                 }
+                row.validate(&mut seen)?;
                 total += row.size();
                 if total > MAX_BYTES {
                     return Err(Failure::Rejected);
@@ -268,7 +352,7 @@ fn worker(
             }
         }
     });
-    if result.is_err() && items.is_none() {
+    if result.is_err() && !writing {
         let _ = child.kill();
     }
     let ok = child.wait().is_ok_and(|s| s.success());
@@ -286,8 +370,23 @@ fn scan(cmd: Command, pulse: &mut Pulse) -> TransferResult<Vec<Item>> {
     pulse(rows.len())?;
     Ok(rows)
 }
-fn write(cmd: Command, rows: &[Item], pulse: &mut Pulse) -> TransferResult<()> {
-    worker(cmd, Some(rows), pulse).map(|_| ())
+fn staging_name(id: u64) -> TransferResult<String> {
+    let nonce = || random().map_err(|_| Failure::Unavailable);
+    Ok(format!(
+        ".fencel-stage-{id:016x}-{:016x}{:016x}",
+        nonce()?,
+        nonce()?
+    ))
+}
+
+fn write<'a>(
+    mut cmd: Command,
+    stage: &str,
+    rows: impl IntoIterator<Item = &'a Item>,
+    pulse: &mut Pulse,
+) -> TransferResult<()> {
+    cmd.arg(stage);
+    worker(cmd, Some(rows.into_iter().collect()), pulse).map(|_| ())
 }
 pub(super) struct Review {
     pub(super) id: u64,
@@ -297,6 +396,7 @@ pub(super) struct Review {
     reply: bool,
     grant: Option<Grant>,
     rows: Vec<Item>,
+    cursor: Cursor,
     index: usize,
     conflict: bool,
 }
@@ -304,6 +404,14 @@ pub(super) struct Review {
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct Page {
     pub token: u64,
+    pub sandbox: u64,
+    pub remote: bool,
+    pub directory: String,
+    pub directories: usize,
+    pub open: bool,
+    pub selectable: bool,
+    pub scoped: bool,
+    pub change: Option<Change>,
     pub import: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply: bool,
@@ -351,7 +459,7 @@ impl Review {
         let mut files = 0;
         let mut bytes = 0;
         let mut skipped = 0;
-        for row in &self.rows {
+        for row in self.scope() {
             if row.skip.is_some() {
                 skipped += 1;
             }
@@ -379,6 +487,10 @@ impl Review {
             reply: false,
             grant: Some(grant),
             rows,
+            cursor: Cursor {
+                hidden,
+                ..Default::default()
+            },
             index: 0,
             conflict: false,
         })
@@ -426,57 +538,6 @@ impl Review {
             .command(false, "normal")?;
         Ok(self.token)
     }
-
-    fn page(&self) -> Page {
-        let mut page = Page {
-            token: self.token,
-            import: self.import,
-            reply: self.reply,
-            count: self.rows.len(),
-            index: self.index,
-            target: if self.import {
-                "project".into()
-            } else {
-                format!("fencel-{:016x}", self.id)
-            },
-            folder: self
-                .grant
-                .as_ref()
-                .map(|g| plain(&g.path.to_string_lossy(), 96))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
-        (page.files, page.bytes, page.skipped) = self.totals();
-        let start = self.index / PAGE * PAGE;
-        for row in self.rows.iter().skip(start).take(PAGE) {
-            let kind = if let Some(reason) = &row.skip {
-                format!("skip: {}", plain(reason, 12))
-            } else if row.directory == Some(true) {
-                "dir".into()
-            } else {
-                format!("{} B", row.size())
-            };
-            let limit = 32;
-            let label = if row.path.chars().count() > limit {
-                format!(
-                    "…{}",
-                    row.path
-                        .chars()
-                        .skip(row.path.chars().count() - limit)
-                        .collect::<String>()
-                )
-            } else {
-                row.path.clone()
-            };
-            page.names
-                .push(format!("{}  ·  {}", plain(&label, limit + 1), kind));
-        }
-        if let Some(row) = self.rows.get(self.index) {
-            page.selected = plain(&row.path, 384);
-            page.text = row.text()
-        }
-        page
-    }
 }
 
 impl<E: Engine> Runtime<E> {
@@ -520,6 +581,10 @@ impl<E: Engine> Runtime<E> {
                         reply: false,
                         grant: None,
                         rows,
+                        cursor: Cursor {
+                            hidden,
+                            ..Default::default()
+                        },
                         index: 0,
                         conflict: false,
                     }
@@ -537,6 +602,7 @@ impl<E: Engine> Runtime<E> {
                     import: false,
                     reply: true,
                     grant: None,
+                    cursor: Cursor::default(),
                     rows: vec![Item {
                         path: format!("claude-{session:016x}.txt"),
                         data: Some(STANDARD.encode(text.as_bytes())),
@@ -550,6 +616,10 @@ impl<E: Engine> Runtime<E> {
             }
             Files::Cancel => return Err(Failure::Cancelled),
             Files::Select { token, .. }
+            | Files::Parent { token }
+            | Files::Enter { token }
+            | Files::Narrow { token }
+            | Files::Refresh { token }
             | Files::Destination { token }
             | Files::Commit { token, .. } => {
                 let review = old.ok_or(Failure::Expired)?;
@@ -561,14 +631,30 @@ impl<E: Engine> Runtime<E> {
         };
         let r = self.allowed(review.id, review.import)?;
         match op {
-            Files::Select { index, .. } => {
-                if index >= review.rows.len() {
+            Files::Select { .. }
+            | Files::Enter { .. }
+            | Files::Parent { .. }
+            | Files::Narrow { .. } => review.navigate(op)?,
+            Files::Refresh { .. } => {
+                if review.import || review.reply {
                     return Err(Failure::Rejected);
                 }
-                review.index = index;
+                let option = if review.cursor.hidden {
+                    "hidden"
+                } else {
+                    "normal"
+                };
+                let cmd = self
+                    .engine
+                    .transfer(r, false, option)
+                    .map_err(|_| Failure::Unavailable)?;
+                review.refresh(scan(cmd, pulse)?)?;
             }
             Files::Destination { .. } => {
-                if review.import {
+                if review.import
+                    || review.grant.is_some()
+                    || !review.scope().any(|r| r.skip.is_none())
+                {
                     return Err(Failure::Rejected);
                 }
                 review.grant = Some(pick(false)?);
@@ -578,6 +664,7 @@ impl<E: Engine> Runtime<E> {
                     return Err(Failure::Rejected);
                 }
                 let mut page = review.page();
+                page.remote = self.engine.remote();
                 if save_copy {
                     if review.import {
                         return Err(Failure::Rejected);
@@ -595,10 +682,11 @@ impl<E: Engine> Runtime<E> {
                 } else {
                     grant.command(true, &page.target)?
                 };
+                let stage = staging_name(review.id)?;
                 let receipt = |state: &str| {
                     let record = serde_json::json!({
                         "version": 1, "sandbox": review.id, "generation": self.book.generation,
-                        "operation": review.token, "import": review.import, "target": page.target,
+                        "operation": review.token, "stage": stage, "import": review.import, "target": page.target,
                         "files": page.files, "bytes": page.bytes, "skipped": page.skipped,
                         "state": state, "timestamp": now()
                     });
@@ -607,7 +695,7 @@ impl<E: Engine> Runtime<E> {
                         .map_err(|_| Failure::UnknownOutcome)
                 };
                 receipt("pending")?;
-                let result = write(command, &review.rows, &mut |n| {
+                let result = write(command, &stage, review.scope(), &mut |n| {
                     pulse(n)?;
                     if review.started.elapsed().as_secs() >= 180 {
                         return Err(Failure::Expired);
@@ -643,7 +731,8 @@ impl<E: Engine> Runtime<E> {
             }
             _ => {}
         }
-        let page = review.page();
+        let mut page = review.page();
+        page.remote = self.engine.remote();
         self.review = Some(review);
         Ok(page)
     }
@@ -653,6 +742,46 @@ impl<E: Engine> Runtime<E> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn folder_browser_exposes_only_direct_children_and_opens_an_empty_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("project/results")).unwrap();
+        fs::write(source.join("project/demo.html"), "<script>bad()</script>").unwrap();
+        fs::write(source.join("report.txt"), "hello").unwrap();
+        let review =
+            Review::project(7, false, Grant::open(source).unwrap(), &mut |_| Ok(())).unwrap();
+        let page = review.page();
+        assert_eq!(page.count, 2);
+        assert_eq!(page.selected, "project");
+        assert!(page.names.iter().all(|n| !n.contains("demo.html")));
+    }
+
+    #[test]
+    fn previews_distinguish_binary_unknown_encoding_and_truncated_lines() {
+        let entry = |bytes: &[u8]| Item {
+            path: "note.txt".into(),
+            data: Some(STANDARD.encode(bytes)),
+            executable: Some(false),
+            directory: None,
+            skip: None,
+        };
+        assert_eq!(entry(b"a\nb").text(), "a\nb");
+        assert_eq!(
+            entry(&[0xff, 0xfe]).text(),
+            "Unknown encoding · No UTF-8 preview"
+        );
+        assert_eq!(entry(b"\0\x01").text(), "Binary file");
+        assert_eq!(entry(b"").text(), "Empty file");
+        for text in ["汉".repeat(1024), "line\n".repeat(100)] {
+            let snippet = entry(text.as_bytes()).text();
+            assert!(snippet.ends_with("Preview truncated"));
+            assert!(snippet.len() <= 360);
+            assert!(snippet.lines().count() <= 10);
+        }
+    }
 
     #[test]
     fn preview_is_inert_bounded_and_same_bytes_are_published() {
@@ -674,19 +803,31 @@ mod tests {
         assert_eq!(items[1].text(), "<script>not_a_command()</script>");
         fs::write(source.join("index.html"), "changed").unwrap();
         let target = Grant::open(root.clone()).unwrap();
-        write(target.command(true, "result").unwrap(), &items, &mut pulse).unwrap();
+        write(
+            target.command(true, "result").unwrap(),
+            &staging_name(1).unwrap(),
+            &items,
+            &mut pulse,
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(root.join("result/index.html")).unwrap(),
             items[1].text()
         );
         assert!(!root.join("result/.env").exists());
         assert_eq!(
-            write(target.command(true, "result").unwrap(), &items, &mut pulse),
+            write(
+                target.command(true, "result").unwrap(),
+                &staging_name(1).unwrap(),
+                &items,
+                &mut pulse
+            ),
             Err(Failure::Conflict)
         );
         assert_eq!(
             write(
                 target.command(true, "cancelled").unwrap(),
+                &staging_name(1).unwrap(),
                 &items,
                 &mut |_| Err(Failure::Cancelled)
             ),
@@ -710,6 +851,10 @@ mod tests {
             reply: false,
             grant: None,
             index: 1,
+            cursor: Cursor {
+                directory: path.clone(),
+                ..Default::default()
+            },
             started: Instant::now(),
             rows: (0..3)
                 .map(|i| Item {

@@ -299,6 +299,8 @@ pub(super) fn sessions(work: Option<[u8; 2]>) -> String {
 pub(super) fn copy_hint(error: Failure) -> &'static str {
     match error {
         Failure::DiskFull => "Free space on the selected engine before importing.",
+        Failure::Permission => "Access denied. Check folder permissions and try again.",
+        Failure::Changed => "Source missing or changed during the scan. Review a fresh copy.",
         Failure::Rejected => {
             "Check folder permissions, unsupported entries and the 16 MiB total limit."
         }

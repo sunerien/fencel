@@ -17,6 +17,51 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "egress"):
                 image.smoke("test", "fixture", False)
 
+    def test_base_failover_reuses_the_manifest_and_records_the_selected_source(self):
+        canonical = image.CATALOG["base"]
+        digest = canonical.split("@")[1]
+        for failures, registry in enumerate(
+            ["public.ecr.aws/docker", "docker.io", "mirror.gcr.io"]
+        ):
+            expected = f"{registry}/library/alpine@{digest}"
+            commands = [subprocess.CalledProcessError(1, "pull")] * failures
+            with patch.object(image, "docker", side_effect=[*commands, "", "linux/arm64"]) as run:
+                self.assertEqual(image.prefetch(), expected)
+                self.assertEqual(run.call_count, failures + 2)
+                for pull in run.call_args_list[:-1]:
+                    self.assertEqual(pull.args[:3], ("pull", "--platform", "linux/arm64"))
+                    self.assertTrue(pull.args[3].endswith("@" + digest))
+                self.assertEqual(run.call_args.args[-1], expected)
+                self.assertEqual(
+                    image.dockerfile(expected).splitlines()[0], f"FROM {expected} AS dev"
+                )
+        self.assertEqual(image.dockerfile(canonical), (image.HERE / "Dockerfile").read_text())
+
+    def test_no_downgrade_on_pull_failure_or_invalid_base(self):
+        with patch.object(
+            image, "docker", side_effect=subprocess.TimeoutExpired("pull", 120)
+        ) as run:
+            with self.assertRaises(RuntimeError):
+                image.prefetch()
+            self.assertEqual(run.call_count, 3)
+        with (
+            patch.object(image, "docker", side_effect=["", "linux/amd64"]),
+            self.assertRaises(ValueError),
+        ):
+            image.prefetch()
+        for invalid in [
+            "docker.io/library/alpine:latest",
+            "docker.io/library/alpine@sha256:" + "0" * 64,
+            "example.invalid/library/alpine@" + image.CATALOG["base"].split("@")[1],
+        ]:
+            with self.assertRaises(ValueError):
+                image.dockerfile(invalid)
+        with (
+            patch.dict(image.CATALOG, base="public.ecr.aws/docker/library/alpine:latest"),
+            self.assertRaises(ValueError),
+        ):
+            image.prefetch()
+
     def test_only_native_linux_arm64(self):
         for arch in ["linux/aarch64", "linux/arm64"]:
             image.require_native(arch)

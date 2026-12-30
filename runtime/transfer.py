@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import signal
 import stat
 import sys
@@ -56,6 +55,19 @@ KEYS = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss")
 
 class Rejected(ValueError):
     pass
+
+
+class Changed(Rejected):
+    pass
+
+
+class Unreadable(Rejected):
+    pass
+
+
+def unchanged(ok):
+    if not ok:
+        raise Changed()
 
 
 def require(ok):
@@ -120,13 +132,14 @@ def child_info(fd, name):
 
 
 def contents(fd, name, info):
-    require(info.st_mode & 0o444)
+    if not info.st_mode & 0o444:
+        raise Unreadable()
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
-        require(stamp(os.fstat(stream.fileno())) == stamp(info))
+        unchanged(stamp(os.fstat(stream.fileno())) == stamp(info))
         data = stream.read(info.st_size + 1)
-        require(len(data) == info.st_size and stamp(os.fstat(stream.fileno())) == stamp(info))
-    require(stamp(child_info(fd, name)) == stamp(info))
+        unchanged(len(data) == info.st_size and stamp(os.fstat(stream.fileno())) == stamp(info))
+    unchanged(stamp(child_info(fd, name)) == stamp(info))
     return data
 
 
@@ -181,10 +194,10 @@ def scan(root, hidden):
             elif stat.S_ISDIR(info.st_mode):
                 sub = os.open(name, DIRECTORY, dir_fd=fd)
                 try:
-                    require(identity(os.fstat(sub)) == identity(info))
+                    unchanged(identity(os.fstat(sub)) == identity(info))
                     yield {"path": path, "directory": True}
                     yield from walk(sub, path + "/", depth + 1)
-                    require(stamp(child_info(fd, name)) == stamp(info))
+                    unchanged(stamp(child_info(fd, name)) == stamp(info))
                 finally:
                     os.close(sub)
             elif info.st_size > FILE_LIMIT:
@@ -203,7 +216,7 @@ def scan(root, hidden):
                     }
             if reason:
                 yield {"path": path, "skip": reason}
-        require(before == stamp(os.fstat(fd)))
+        unchanged(before == stamp(os.fstat(fd)))
 
     yield from walk(root, "", 0)
 
@@ -286,9 +299,9 @@ def fingerprint(row):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).digest()
 
 
-def publish(root, dest, stream, emit, verify=lambda: None):
+def publish(root, dest, stream, emit, verify=lambda: None, *, stage):
     require(not excluded(component(dest)))
-    stage = ".fencel-stage-" + secrets.token_hex(16)
+    require(re.fullmatch(r"\.fencel-stage-[0-9a-f]{16}-[0-9a-f]{32}", stage))
     os.mkdir(stage, 0o700, dir_fd=root)
     fd = os.open(stage, DIRECTORY, dir_fd=root)
     original = identity(os.fstat(fd))
@@ -338,7 +351,7 @@ def emit(message):
 
 
 def main():
-    mode, path, dev, ino, option = sys.argv[1:]
+    mode, path, dev, ino, option, *stage = sys.argv[1:]
     signal.alarm(120)
     root = open_root(path)
     expected = identity(os.fstat(root))
@@ -354,18 +367,23 @@ def main():
         if dev != "guest":
             require(expected == (int(dev), int(ino)))
         if mode == "scan":
+            require(not stage)
             for row in scan(root, option == "hidden"):
                 emit(row)
             verify()
         else:
-            require(mode == "write")
-            publish(root, option, sys.stdin.buffer, emit, verify)
+            require(mode == "write" and len(stage) == 1)
+            publish(root, option, sys.stdin.buffer, emit, verify, stage=stage[0])
         emit({"done": True})
     finally:
         os.close(root)
 
 
 def failure(error):
+    if isinstance(error, (PermissionError, Unreadable)):
+        return "permission"
+    if isinstance(error, (FileNotFoundError, Changed)):
+        return "changed"
     if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
         return "diskFull"
     return "rejected"

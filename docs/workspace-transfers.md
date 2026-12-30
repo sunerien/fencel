@@ -1,4 +1,4 @@
-# Reviewed local workspace transfers
+# Reviewed workspace transfers
 
 The [local lifecycle build](local-runtime.md) supports copies between this
 Mac and an owned offline Linux volume. The controller never mounts the Mac
@@ -34,11 +34,13 @@ is absent. A second creation is never required to recover an import.
    on its workspace. The Mac folder picker grants one directory to the
    controller. The view cannot supply a path. A stopped sandbox also accepts
    an import. A retained volume is read-only for transfers.
-2. Review the counts and the paged list of relative paths. Select a row to
-   see its full relative path and a bounded plain text preview or skip reason.
-   Directories precede their children. Binary files have no text preview.
-   HTML, scripts and filenames have no active actions. The worker never
-   follows project hooks, checks out Git files or extracts archives.
+2. Check the sandbox ID and the **Local Linux** or **Remote Linux** label.
+   `/workspace` belongs to that Linux target. The directory picker always
+   runs on this Mac. Select a row and use **Open folder**, **Parent folder**,
+   **Next** and **Previous** to browse three direct children at a time.
+   Tab moves focus and Enter activates a button. Long labels show a suffix
+   and a row number. Check the full, wrapping relative path in the preview.
+   Empty folders, skipped entries and empty files have separate labels.
 3. **Confirm import** publishes the reviewed snapshot under
    `/workspace/project`. Source edits made after preview are excluded.
    Start a new preview to include them. An existing project is preserved.
@@ -48,12 +50,41 @@ is absent. A second creation is never required to recover an import.
    files**, reopen the same workspace ID to recover results. Permanent
    deletion destroys the volume and cannot be undone.
 
+## Inspect changes
+
+**Files** shows inert UTF-8 samples, limited to eight source lines and 320
+bytes. The preview marks truncation, including when a large escaped reply
+needs room for the selected path. A control-byte or NUL sample is marked
+binary. Other invalid UTF-8 has an unknown-encoding notice. Transfer keeps
+the approved original bytes. HTML and scripts stay plain text. The worker
+never executes project hooks, extracts archives or sends files to a model.
+
+Tasks can keep writing while you browse. The controller captures each
+accepted entry in memory and checks for changes while reading. This does
+not provide an atomic point-in-time view across a whole directory. Stop
+writers first for a consistent build. **Refresh files** repeats the scan
+with the same hidden-file choice. It compares the reviewed paths, accepted
+bytes, executable flags and skip reasons. Timestamps alone and changes
+inside skipped entries are invisible. The new review reports a change, no
+observed change or a missing selection. It clears any previous export
+scope, destination and conflict approval. A failed scan drops the old
+review. A delayed reply cannot replace the current request.
+
 ## Export and cancellation
 
-Choose **Choose destination** to select a Mac parent folder. Review the
-destination and press **Confirm export**. The full accepted tree, including
-the `project` subdirectory when present, is published as
-`fencel-<sandbox-id>`. Selecting a row changes only the preview.
+Select a row to preview it. Choose one of two scopes before confirming.
+
+- **Use selected only** limits the export to that file or folder, including
+  its descendants and the parent directories needed to keep relative paths.
+  For example, exporting `project/out/report.txt` leaves its siblings behind.
+  Use **Choose destination** and then **Confirm export**. To choose again,
+  refresh or cancel the review.
+- **Export whole workspace…** opens the picker for all accepted entries,
+  including empty directories. Check the totals, Mac parent folder and
+  proposed name, then use **Confirm full export**.
+
+Both paths create a new `fencel-<sandbox-id>` folder with the reviewed
+bytes. The separate **Export reply** flow only exposes that private reply.
 
 A name collision never replaces earlier files. **Save separate copy** is
 the explicit conflict option. It appends a unique suffix and keeps the old
@@ -101,12 +132,21 @@ relative to open directories, stages in a random private sibling, checks
 the staged tree against the approved records and uses exclusive rename.
 
 The private `~/.fencel-local/last-transfer.json` records the latest commit
-attempt with opaque IDs, counts, generated destination name and outcome.
-If publication is unconfirmed or the record says pending, inspect the
-specific destination before retrying. A killed worker may leave a private
-`.fencel-stage-<random>` directory. Never clean by prefix. Verify the
-transaction, parent, ownership, contents and absence of an active worker
-before removing a leftover. Uncertain ownership requires manual review.
+attempt with opaque IDs, counts, generated destination and staging names
+and outcome. The controller records the stage before starting the writer.
+An interrupted worker can leave a private
+`.fencel-stage-<sandbox-id>-<random>` directory. If the latest record says
+pending or publication is unconfirmed, inspect its exact destination and
+stage before another transfer replaces the receipt. Verify the parent,
+owner, contents and absence of an active worker before removing a leftover.
+Never clean by prefix. Uncertain ownership requires manual review.
+
+For access errors check the selected folder's permissions. For missing or
+changed entries wait for the writer to finish and start a fresh preview.
+After disconnecting, reconnect to the same engine and inspect the receipt
+before retrying. A failed export can be retried in a new folder without
+modifying any previous result. Rolling back the app requires no workspace
+migration. Keep exported folders and the original project intact.
 The development build does not defend against a compromised host account
 or Docker daemon. Production activation and OS isolation remain pending.
 
@@ -119,7 +159,14 @@ verified dev image selected in the [launch instructions](local-runtime.md).
 python3 -I -B -m unittest discover -s runtime
 cargo test --offline --locked --workspace --all-features
 cargo test --offline --locked --features local-runtime local::transfer::live -- --ignored --nocapture
+cargo test --offline --locked --features local-runtime live_project_copy_through_wizard -- --ignored
 ```
+
+The CPUI test replaces the native picker with a disposable directory grant.
+It checks SHA-256 inside the container and after a selected-file export,
+including a source edit after review, a skipped credential and an unexecuted
+script. The offscreen tests cover keyboard navigation at 800 × 640, path
+wrapping, stale replies, refresh, conflicts and rejected links.
 
 A single warm local run on 2026-12-26 used an Apple M4, macOS 27.2.1,
 Docker Engine 27.5.1 on Linux ARM64 and a debug controller. The sample was
