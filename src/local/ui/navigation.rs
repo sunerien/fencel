@@ -35,8 +35,9 @@ pub(super) struct Navigation {
 impl Snapshot {
     // Each surface gets an independent scroll and focus scope. Keep the
     // scope stable during polling, even as output grows or rows move.
-    pub(super) fn panel_key(&self) -> [bool; 8] {
+    pub(super) fn panel_key(&self) -> [bool; 9] {
         [
+            self.wizard.is_some(),
             self.execution.is_some(),
             self.api.is_some(),
             self.file.is_some(),
@@ -49,7 +50,7 @@ impl Snapshot {
     }
 
     pub(super) fn dashboard(&self) -> bool {
-        self.panel_key() == [false; 8]
+        self.panel_key() == [false; 9]
     }
 }
 
@@ -79,7 +80,10 @@ impl Navigation {
             }
             self.updated = Some((now(), msg.seq));
             self.rows.clone_from(&msg.rows);
-            if let Some(Action::Create { id, .. }) = self.request {
+            if let Some(Action::Wizard {
+                op: wizard::Op::Confirm { id, .. },
+            }) = self.request
+            {
                 self.go(Destination::Overview(id));
             }
             if self.page.id().is_some() && self.selected().is_none() {
@@ -112,7 +116,7 @@ fn button(ui: &mut Ui<'_>, text: &str, active: bool, disabled: bool) -> bool {
         })
 }
 
-fn failure(code: Code, interrupted: bool) -> (&'static str, &'static str) {
+pub(super) fn failure(code: Code, interrupted: bool) -> (&'static str, &'static str) {
     match code {
         Code::Unavailable if interrupted => (
             "Offline",
@@ -172,6 +176,7 @@ fn failure(code: Code, interrupted: bool) -> (&'static str, &'static str) {
 impl Client {
     pub(super) fn reset_selection(&mut self) {
         self.nav = Navigation::default();
+        self.form = creation::Form::default();
         self.drafts = settings::Drafts::default();
         self.name = Workspace::Studio;
         self.next = (0, network::Route::Offline, network::Egress::Offline);
@@ -201,6 +206,7 @@ impl Client {
             && self.nav.updated.is_some()
             && self.state.error.is_none()
             && self.state.confirm.is_none()
+            && !matches!(self.state.copy, Some(Err(_)))
             && self.nav.page != Destination::Settings
     }
 
@@ -500,100 +506,19 @@ impl Client {
 
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
-                ui.heading("New sandbox");
-                ui.text("15 min lifetime · 5 min idle · Files retained on expiry.")
-                    .muted();
-                if !self.pending {
-                    ui.row().gap(8).children(|ui| {
-                        for name in [Workspace::Studio, Workspace::Scratch] {
-                            let b = ui.button(format!("{name:?}")).small();
-                            if (if self.name == name {
-                                b.primary()
-                            } else {
-                                b.outline()
-                            })
-                            .clicked()
-                            {
-                                self.name = name
-                            }
-                        }
-                    });
-                    ui.row().gap(8).children(|ui| {
-                        for (t, label) in [
-                            (Template::Dev, "Development"),
-                            (Template::Assistant, "Assistant"),
-                        ] {
-                            if !local && t == Template::Assistant {
-                                continue;
-                            }
-                            let b = ui.button(label).small();
-                            if (if self.template == t {
-                                b.primary()
-                            } else {
-                                b.outline()
-                            })
-                            .clicked()
-                            {
-                                self.template = t
-                            }
-                        }
-                    });
-                    ui.text(&crate::domain::CATALOG.tools).text_sm();
-                    if !self.state.rows.is_empty()
-                        && ui.button("Preview cleanup").small().outline().clicked()
-                    {
-                        action = Some(limits::action(resources::Op::Review { only: None }))
-                    }
-                    self.route(ui);
-                    if self.next.2 == network::Egress::CodeV1 {
-                        ui.text("Claude Code · Assistant only · Paid session")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::MessagesV1 {
-                        ui.text("Claude API · Paid approval per message")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::FetchV1 {
-                        ui.text("HTTPS GET · Approval per request")
-                            .text_sm()
-                            .font_medium();
-                    } else if self.next.2 == network::Egress::ModelsV1 {
-                        ui.text("Gateway v1 · API status only")
-                            .text_sm()
-                            .font_medium();
-                    }
-                    if self
-                        .state
-                        .rows
-                        .iter()
-                        .any(|r| r.name == self.name && r.phase != Phase::Retained)
-                    {
-                        ui.text("This slot is occupied.").muted();
-                    } else if self.next.2 == network::Egress::CodeV1
-                        && self.template != Template::Assistant
-                    {
-                        ui.text("Select the assistant template.").muted();
-                    } else if ui.button("Create sandbox").primary().clicked() {
-                        match random() {
-                            Ok(id) => {
-                                action = Some(Action::Create {
-                                    profile: self.next.0,
-                                    id,
-                                    name: self.name,
-                                    template: self.template,
-                                })
-                            }
-                            Err(err) => self.state.error = Some(err),
-                        }
-                    }
-                }
+                action=self.configure(ui).or(action);
             });
             panel(ui, |ui| {
-                ui.heading("Workspaces");
+                ui.row().w_fill().items_center().justify_between().children(|ui|{
+                    ui.heading("Workspaces");
+                    if !self.state.rows.is_empty() && ui.button("Preview cleanup").small().outline().clicked() {
+                        action=Some(limits::action(resources::Op::Review{only:None}));
+                    }
+                });
 
                 if self.state.rows.is_empty() {
                     ui.text("No workspaces yet.").muted();
-                    ui.text("Create a sandbox, then import a copy of your project.");
+                    ui.text("Start empty or select Project copy to review a local folder.");
                     ui.separator();
                     ui.heading("Environment setup");
                     if local {
@@ -606,6 +531,9 @@ impl Client {
                     let id = row.id;
                     ui.key(id, |ui| {
                         ui.text(format!("{:?} · {} · {:?}",row.name,row.template.id(),row.phase)).font_semibold();
+                        if matches!(row.phase,Phase::Running|Phase::Restarted) {
+                            ui.text(creation::sessions(row.work)).text_sm().muted();
+                        }
                         ui.row().gap(8).items_center().children(|ui| {
                             if ui.button(format!("Open {id:016x}")).small().outline().clicked() {
                                 self.nav.go(Destination::Overview(id));
@@ -653,7 +581,7 @@ impl Client {
         action
     }
 
-    fn route(&self, ui: &mut Ui<'_>) {
+    pub(super) fn route(&self, ui: &mut Ui<'_>) {
         let route = match self.next.1 {
             network::Route::Offline => "Offline",
             network::Route::Direct => "Direct",
@@ -675,6 +603,21 @@ impl Client {
                 action = Some(Action::Refresh);
             }
         });
+        if let Some(outcome) = self.state.copy {
+            match outcome {
+                Ok(()) => {
+                    ui.text("Project copied to /workspace/project")
+                        .font_semibold();
+                }
+                Err(e) => {
+                    ui.text(format!(
+                        "Sandbox created · Import not confirmed · {}",
+                        creation::copy_hint(e)
+                    ))
+                    .font_semibold();
+                }
+            }
+        }
         if self.nav.page == Destination::Events(id) {
             ui.heading("Sandbox events");
             ui.text("Latest five host events, filtered to this sandbox. Earlier entries may have expired.").muted();
@@ -695,6 +638,9 @@ impl Client {
         ui.row().w_fill().gap(16).items_stretch().children(|ui| {
             panel(ui, |ui| {
                 ui.heading("Lifecycle");
+                if matches!(row.phase, Phase::Running | Phase::Restarted) {
+                    ui.text(creation::sessions(row.work)).font_medium();
+                }
                 ui.text(match row.phase {
                     Phase::Running | Phase::Restarted => {
                         "Stop ends running sessions. The workspace and its files stay on this host."
@@ -715,7 +661,7 @@ impl Client {
                 match row.phase {
                     Phase::Running | Phase::Restarted => {
                         if ui.button("Stop").outline().clicked() {
-                            action = Some(Action::Stop { id })
+                            action = Some(creation::review(wizard::Intent::Stop { id }))
                         }
                     }
                     Phase::Retained => {

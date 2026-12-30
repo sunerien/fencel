@@ -15,6 +15,8 @@ mod remote;
 mod resources;
 #[cfg(feature = "local-runtime")]
 mod transfer;
+#[cfg(feature = "local-runtime")]
+mod wizard;
 use crate::{
     domain::{Code, NetworkProfile, Template, Workspace},
     store::Store,
@@ -59,6 +61,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Wizard {
+        op: wizard::Op,
+    },
     #[cfg(feature = "local-runtime")]
     Doctor {
         op: doctor::Op,
@@ -180,6 +186,30 @@ struct Book {
 }
 
 impl Book {
+    fn check_slot(&self, name: Workspace, template: Template, profile: u8) -> Result<(), Code> {
+        if self
+            .profile(profile)
+            .map_err(|_| Code::InvalidConfig)?
+            .egress
+            == network::Egress::CodeV1
+            && template != Template::Assistant
+        {
+            return Err(Code::InvalidConfig);
+        }
+        if self.items.len() >= 64
+            || self
+                .items
+                .iter()
+                .filter(|r| r.phase != Phase::Purged)
+                .count()
+                >= 12
+            || self.items.iter().any(|r| r.name == name && r.active())
+        {
+            return Err(Code::Conflict);
+        }
+        Ok(())
+    }
+
     fn get(&self, id: u64) -> Result<&Resource, Code> {
         self.items.iter().find(|r| r.id == id).ok_or(Code::Conflict)
     }
@@ -369,6 +399,8 @@ struct Runtime<E> {
     hosts: remote::Manager,
     #[cfg(feature = "local-runtime")]
     cleanup: Option<resources::Plan>,
+    #[cfg(feature = "local-runtime")]
+    wizard: Option<wizard::Plan>,
     store: Store,
     book: Book,
     #[cfg(feature = "local-runtime")]
@@ -425,6 +457,8 @@ impl<E: Engine> Runtime<E> {
             hosts: remote::Manager::default(),
             #[cfg(feature = "local-runtime")]
             cleanup: None,
+            #[cfg(feature = "local-runtime")]
+            wizard: None,
             store,
             book,
             #[cfg(feature = "local-runtime")]
@@ -522,6 +556,7 @@ impl<E: Engine> Runtime<E> {
         match action {
             #[cfg(feature = "local-runtime")]
             Action::Doctor { .. }
+            | Action::Wizard { .. }
             | Action::Resources { .. }
             | Action::Host { .. }
             | Action::Api { .. }
@@ -546,16 +581,6 @@ impl<E: Engine> Runtime<E> {
                 template,
                 profile,
             } => {
-                if self
-                    .book
-                    .profile(profile)
-                    .map_err(|_| Code::InvalidConfig)?
-                    .egress
-                    == network::Egress::CodeV1
-                    && template != Template::Assistant
-                {
-                    return Err(Code::InvalidConfig);
-                }
                 if let Ok(old) = self.book.get(id) {
                     return if old.name == name && old.template == template && old.profile == profile
                     {
@@ -564,19 +589,10 @@ impl<E: Engine> Runtime<E> {
                         Err(Code::Conflict)
                     };
                 }
-                if id == 0
-                    || self.book.items.len() >= 64
-                    || self
-                        .book
-                        .items
-                        .iter()
-                        .filter(|r| r.phase != Phase::Purged)
-                        .count()
-                        >= 12
-                    || self.book.items.iter().any(|r| r.name == name && r.active())
-                {
+                if id == 0 {
                     return Err(Code::Conflict);
                 }
+                self.book.check_slot(name, template, profile)?;
                 self.book.items.push(Resource {
                     id,
                     name,

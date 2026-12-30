@@ -890,7 +890,8 @@ mod code_view {
             ("Save revision", false),
             ("Use for next sandbox", true),
             ("Assistant", true),
-            ("Create sandbox", false),
+            ("Review sandbox", false),
+            ("Create sandbox", true),
             ("Claude Code", true),
             ("Review Claude Code", true),
         ] {

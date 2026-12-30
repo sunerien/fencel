@@ -319,7 +319,109 @@ pub(super) struct Page {
     pub error: Option<Failure>,
 }
 
+/// Only review metadata can cross the creation channel. The transfer
+/// token and snapshot contents stay with the controller.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Project {
+    pub folder: String,
+    pub files: usize,
+    pub bytes: usize,
+    pub skipped: usize,
+    pub count: usize,
+    pub index: usize,
+    pub selected: String,
+    pub disposition: String,
+}
+
+fn tail(value: &str, limit: usize) -> String {
+    let len = value.chars().count();
+    if len <= limit {
+        return plain(value, limit);
+    }
+    let suffix: String = value.chars().skip(len - limit + 1).collect();
+    format!("…{}", plain(&suffix, limit - 1))
+}
+
 impl Review {
+    fn totals(&self) -> (usize, usize, usize) {
+        let mut files = 0;
+        let mut bytes = 0;
+        let mut skipped = 0;
+        for row in &self.rows {
+            if row.skip.is_some() {
+                skipped += 1;
+            }
+            if row.data.is_some() {
+                files += 1;
+                bytes += row.size();
+            }
+        }
+        (files, bytes, skipped)
+    }
+
+    pub(super) fn project(
+        id: u64,
+        hidden: bool,
+        grant: Grant,
+        pulse: &mut Pulse,
+    ) -> TransferResult<Self> {
+        let option = if hidden { "hidden" } else { "normal" };
+        let rows = scan(grant.command(false, option)?, pulse)?;
+        Ok(Self {
+            id,
+            token: random().map_err(|_| Failure::Unavailable)?,
+            started: Instant::now(),
+            import: true,
+            grant: Some(grant),
+            rows,
+            index: 0,
+            conflict: false,
+        })
+    }
+
+    pub(super) fn project_entry(&self, index: usize) -> TransferResult<Project> {
+        if index != 0 && index >= self.rows.len() {
+            return Err(Failure::Rejected);
+        }
+        let grant = self.grant.as_ref().ok_or(Failure::Rejected)?;
+        let (files, bytes, skipped) = self.totals();
+        let (selected, disposition) = self
+            .rows
+            .get(index)
+            .map(|row| {
+                let label = if let Some(reason) = &row.skip {
+                    format!("Skipped · {}", plain(reason, 24))
+                } else if row.directory == Some(true) {
+                    "Directory".into()
+                } else {
+                    format!("File · {} B", row.size())
+                };
+                (tail(&row.path, 80), label)
+            })
+            .unwrap_or_default();
+        Ok(Project {
+            folder: tail(&grant.path.to_string_lossy(), 80),
+            files,
+            bytes,
+            skipped,
+            count: self.rows.len(),
+            index,
+            selected,
+            disposition,
+        })
+    }
+
+    pub(super) fn validate_project(&self) -> TransferResult<u64> {
+        if self.started.elapsed().as_secs() >= 180 {
+            return Err(Failure::Expired);
+        }
+        self.grant
+            .as_ref()
+            .ok_or(Failure::Rejected)?
+            .command(false, "normal")?;
+        Ok(self.token)
+    }
+
     fn page(&self) -> Page {
         let mut page = Page {
             token: self.token,
@@ -338,15 +440,7 @@ impl Review {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        for row in &self.rows {
-            if row.skip.is_some() {
-                page.skipped += 1
-            }
-            if row.data.is_some() {
-                page.files += 1;
-                page.bytes += row.size()
-            }
-        }
+        (page.files, page.bytes, page.skipped) = self.totals();
         let start = self.index / PAGE * PAGE;
         for row in self.rows.iter().skip(start).take(PAGE) {
             let kind = if let Some(reason) = &row.skip {
@@ -404,24 +498,24 @@ impl<E: Engine> Runtime<E> {
                 let import = matches!(op, Files::Import { .. });
                 let r = self.allowed(id, import)?;
                 let option = if hidden { "hidden" } else { "normal" };
-                let grant = if import { Some(pick(true)?) } else { None };
-                let command = match &grant {
-                    Some(g) => g.command(false, option)?,
-                    None => self
+                if import {
+                    Review::project(id, hidden, pick(true)?, pulse)?
+                } else {
+                    let command = self
                         .engine
                         .transfer(r, false, option)
-                        .map_err(|_| Failure::Unavailable)?,
-                };
-                let rows = scan(command, pulse)?;
-                Review {
-                    id,
-                    token: random().map_err(|_| Failure::Unavailable)?,
-                    started: Instant::now(),
-                    import,
-                    grant,
-                    rows,
-                    index: 0,
-                    conflict: false,
+                        .map_err(|_| Failure::Unavailable)?;
+                    let rows = scan(command, pulse)?;
+                    Review {
+                        id,
+                        token: random().map_err(|_| Failure::Unavailable)?,
+                        started: Instant::now(),
+                        import: false,
+                        grant: None,
+                        rows,
+                        index: 0,
+                        conflict: false,
+                    }
                 }
             }
             Files::Cancel => return Err(Failure::Cancelled),

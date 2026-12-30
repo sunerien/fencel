@@ -67,6 +67,8 @@ fn snapshot(request: u64, seq: u64, ids: &[u64]) -> Snapshot {
         rows: ids
             .iter()
             .map(|&id| Row {
+                work: None,
+                busy: true,
                 id,
                 name: Workspace::Studio,
                 template: Template::Dev,
@@ -92,7 +94,7 @@ fn loading_setup_and_keyboard_settings_use_the_same_private_channel() {
         "Connected",
         "Environment setup",
         "No workspaces yet.",
-        "Create sandbox",
+        "Review sandbox",
     ] {
         v.see(label);
     }
@@ -106,7 +108,7 @@ fn loading_setup_and_keyboard_settings_use_the_same_private_channel() {
     v.click("Sandboxes");
     assert_eq!(v.request().action, Action::Refresh);
     v.reply(snapshot(3, 0, &[]));
-    v.see("Create sandbox");
+    v.see("Review sandbox");
 }
 
 #[test]
@@ -190,21 +192,48 @@ fn lost_stop_ack_is_read_only_and_refresh_never_reissues_the_stop() {
     v.request();
     v.reply(snapshot(2, 4, &[42]));
     v.click("Stop");
-    assert_eq!(v.request().action, Action::Stop { id: 42 });
+    let intent = wizard::Intent::Stop { id: 42 };
+    assert_eq!(v.request().action, creation::review(intent));
+    v.reply(Snapshot {
+        wizard: Some(Ok(wizard::Page {
+            id: 42,
+            token: 5,
+            intent,
+            route: network::Route::Offline,
+            egress: network::Egress::Offline,
+            work: Some([1, 0]),
+            project: None,
+        })),
+        ..snapshot(3, 4, &[])
+    });
+    v.see("Commands 1 · API streams 0");
+    v.click("Confirm stop");
+    assert_eq!(
+        v.request().action,
+        Action::Wizard {
+            op: wizard::Op::Confirm { id: 42, token: 5 }
+        }
+    );
     v.client.clock -= Duration::from_secs(181);
     v.frame();
     v.see("Offline");
     v.see("Stale · Read only");
-    v.see("Request 3");
+    v.see("Request 4");
     v.see("000000000000002a");
-    v.reply(snapshot(3, 6, &[]));
-    for label in ["Stop", "Terminal", "Create sandbox"] {
+    v.reply(snapshot(4, 6, &[]));
+    for label in [
+        "Stop",
+        "Terminal",
+        "Create sandbox",
+        "Review sandbox",
+        "Confirm stop",
+    ] {
         assert!(!visible(&v.ctx, label));
     }
     v.click("Reconnect");
     let req = v.request();
-    assert_eq!((req.request, req.action), (4, Action::Refresh));
-    v.reply(snapshot(4, 6, &[]));
+    assert_eq!((req.request, req.action), (5, Action::Refresh));
+    v.reply(snapshot(5, 6, &[]));
     v.see("No workspaces yet.");
     v.see("Connected");
 }

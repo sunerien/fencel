@@ -7,6 +7,27 @@ A read-only mount with an overlay would keep the host tree visible during
 the session and complicate recovery. Snapshots cost memory and copy time,
 but the guest only receives the approved bytes.
 
+## Copy during creation
+
+Choose **Project copy** in **New sandbox**. To include ordinary hidden
+entries, enable **Include dotfiles** under **Advanced** before selecting
+**Choose folder**. Select a Mac directory in the system picker. The
+controller scans the folder once under the same rules as an import.
+Cancel the picker or the scan to leave both the source and engine alone.
+
+Check the selected host and folder, counts, bytes and destination.
+**Previous** and **Next** show each relative name, size or skip reason.
+A leading ellipsis marks a shortened path. The view receives metadata
+only. Use **Edit configuration** to discard the snapshot and choose again
+if the selection is unclear. The review expires after three minutes.
+**Create sandbox** creates new compute first and then publishes exactly
+the reviewed bytes to `/workspace/project`. Later source edits are excluded.
+
+A copy failure leaves the created sandbox visible under its original ID.
+Check **Files & export** and the [transfer receipt](#recovery) before
+retrying. Use **Import folder** on that sandbox only if the destination
+is absent. A second creation is never required to recover an import.
+
 ## Import and inspect
 
 1. Start the opt-in local build, create a sandbox and choose **Import folder**
@@ -66,7 +87,9 @@ system folder picker. The worker is embedded into the controller at build
 time. Its only transfer protocol is a bounded sequence of directory or
 regular-file records. The helper container uses the selected image ID, no
 network, a read-only root and the exact labeled volume. Export mounts the
-volume read-only. Remote paths and transfers are unsupported.
+volume read-only. A [verified SSH target](adr/0009-ssh-hosts.md)
+uses the same copy protocol over the private engine connection. The source
+picker always selects a Mac directory. Arbitrary remote paths are unsupported.
 
 ## Recovery
 

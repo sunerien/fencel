@@ -1,4 +1,5 @@
 //! One inherited private channel for the local development view. No listeners.
+mod creation;
 mod diagnostics;
 mod hosts;
 #[cfg(test)]
@@ -10,6 +11,8 @@ mod navigation;
 use navigation::Navigation;
 #[cfg(test)]
 mod navigation_tests;
+#[cfg(test)]
+mod wizard_tests;
 #[cfg(test)]
 pub(super) use messages::exercise_messages;
 mod settings;
@@ -54,6 +57,10 @@ struct Request {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wizard: Option<Result<wizard::Page, wizard::Fault>>,
+    #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
+    copy: Option<Result<(), Failure>>,
     #[serde(rename = "x", default, skip_serializing_if = "std::ops::Not::not")]
     endpoint_changed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +101,10 @@ struct Activity {
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Row {
+    #[serde(rename = "b", default, skip_serializing_if = "std::ops::Not::not")]
+    busy: bool,
+    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
+    work: Option<[u8; 2]>,
     id: u64,
     #[serde(rename = "n")]
     name: Workspace,
@@ -111,6 +122,14 @@ pub(super) struct Row {
     gateway: network::Egress,
 }
 impl Snapshot {
+    fn measure<E: Engine>(&mut self, run: &Runtime<E>) {
+        for row in &mut self.rows {
+            if matches!(row.phase, Phase::Running | Phase::Restarted) {
+                row.work = run.counts(row.id);
+            }
+        }
+    }
+
     fn at(book: &Book, request: u64) -> Self {
         Self {
             request,
@@ -122,6 +141,8 @@ impl Snapshot {
                 .rev()
                 .filter(|r| r.phase != Phase::Purged)
                 .map(|r| Row {
+                    work: None,
+                    busy: r.active(),
                     id: r.id,
                     name: r.name,
                     template: r.template,
@@ -286,6 +307,7 @@ pub(super) fn serve<E: Engine>(
 
 fn clear_reviews<E: Engine>(run: &mut Runtime<E>) {
     run.cleanup = None;
+    run.wizard = None;
     run.review = None;
     run.confirmation = None;
     run.credential_review = None;
@@ -309,6 +331,10 @@ fn serve_selected<E: Engine>(
 ) -> io::Result<()> {
     let request = req.request;
     let trace = Trace::new(req.context, request);
+    if let Action::Wizard { op } = req.action {
+        return creation::reply(socket, run, req, op, Grant::pick);
+    }
+    run.wizard = None;
     if let Action::Resources { op } = req.action {
         let plan = run.cleanup.take();
         clear_reviews(run);
@@ -466,8 +492,11 @@ fn serve_selected<E: Engine>(
         return transfer_reply(socket, run, req, op);
     }
     run.publish = Some(progress(socket, request)?);
-    let result = if matches!(req.action, Action::Remove { .. }) {
-        // Raw rm is an internal recovery operation. The view must supply a reviewed plan.
+    let result = if matches!(
+        req.action,
+        Action::Create { .. } | Action::Stop { .. } | Action::Remove { .. }
+    ) {
+        // Creation, stop and cleanup require a reviewed plan on this channel.
         Err(Code::Denied)
     } else if req.action != Action::Refresh
         && (req.generation != run.book.generation || req.after != run.book.seq)
@@ -498,6 +527,9 @@ fn serve_selected<E: Engine>(
     reply.done = true;
     reply.endpoint_changed = run.endpoint_changed();
     reply.error = result.err();
+    if reply.error.is_none() {
+        reply.measure(run);
+    }
     reply.confirm = run.confirmation.map(|(id, token, _)| (id, token));
     ipc::send(socket, &reply)
 }
@@ -609,6 +641,7 @@ pub(crate) fn launch() -> ExitCode {
 
 pub(super) struct Client {
     nav: Navigation,
+    form: creation::Form,
     targets: hosts::State,
     next_check: Option<Instant>,
     socket: UnixDatagram,
@@ -627,6 +660,7 @@ pub(super) struct Client {
     cancelled: bool,
     hidden: bool,
     clock: Instant,
+    submitted: Instant,
     template: Template,
     name: Workspace,
 }
@@ -639,6 +673,7 @@ impl Client {
         Ok(Self {
             socket,
             nav: Navigation::default(),
+            form: creation::Form::default(),
             targets: hosts::State::default(),
             next_check: None,
             grant: 0,
@@ -656,6 +691,7 @@ impl Client {
             cancelled: false,
             hidden: false,
             clock: Instant::now(),
+            submitted: Instant::now(),
             template: Template::Dev,
             name: Workspace::Studio,
         })
@@ -730,9 +766,7 @@ impl Client {
         }
         self.clock = Instant::now();
         self.pending = true;
-        if matches!(action, Action::Create { .. }) {
-            self.next = (0, network::Route::Offline, network::Egress::Offline);
-        }
+        self.submitted = self.clock;
         self.state.confirm = None;
         Ok(())
     }
@@ -810,6 +844,23 @@ impl Client {
             } else if msg.api.is_none() {
                 self.messages = messages::View::default();
             }
+            // A stale or rejected confirmation has no allocated row.
+            // Keep safe selections until the controller accepts that ID.
+            if let Some(Action::Wizard {
+                op: wizard::Op::Confirm { id, .. },
+            }) = self.nav.request
+                && matches!(
+                    self.state.wizard,
+                    Some(Ok(wizard::Page {
+                        intent: wizard::Intent::Create { .. },
+                        ..
+                    }))
+                )
+                && msg.rows.iter().any(|r| r.id == id)
+            {
+                self.form = creation::Form::default();
+                self.next = (0, network::Route::Offline, network::Egress::Offline);
+            }
             self.nav.observe(&msg);
             self.state = msg;
             self.clock = Instant::now();
@@ -817,7 +868,8 @@ impl Client {
         if self.pending
             && self.clock.elapsed()
                 > Duration::from_secs(
-                    if self.transfer
+                    if matches!(self.nav.request, Some(Action::Wizard { .. }))
+                        || self.transfer
                         || self.diagnosing
                         || self.credential_pending
                         || matches!(self.network_op, Some(NetOp::Test { .. }))
@@ -859,6 +911,16 @@ impl Client {
             && let Some(error) = self.state.error
         {
             return self.recover(ui, error);
+        }
+        if self.pending
+            && let Some(Action::Wizard { op }) = self.nav.request
+        {
+            return self.preparing(ui, op);
+        }
+        if !self.pending
+            && let Some(page) = &self.state.wizard
+        {
+            return creation::confirm(ui, page, &self.targets.alias);
         }
         if self.pending && self.diagnosing {
             ui.heading("Running diagnostics");
@@ -1394,7 +1456,9 @@ fn network_full_dashboard_fits_a_local_datagram() {
         seq: id,
         done: true,
         rows: (0..12)
-            .map(|_| Row {
+            .map(|i| Row {
+                work: (i < 2).then_some([4, 1]),
+                busy: i < 2,
                 id,
                 name: Workspace::Scratch,
                 template: Template::Assistant,

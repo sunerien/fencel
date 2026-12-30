@@ -417,6 +417,7 @@ mod tests {
             ("Claude API", false),
             ("Save revision", false),
             ("Use for next sandbox", true),
+            ("Review sandbox", true),
             ("Create sandbox", true),
             ("Claude API", true),
         ] {

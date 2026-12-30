@@ -58,6 +58,22 @@ fn task_matches(cmd: &Value, r: &Resource) -> bool {
     false
 }
 
+#[cfg(feature = "local-runtime")]
+fn check_measurement(data: &Value, started: Option<&str>) -> Result<(), Code> {
+    if data["State"]["Status"] != "running"
+        || started.is_none()
+        || data["State"]["StartedAt"].as_str() != started
+    {
+        return Err(Code::Conflict);
+    }
+    // policy() already verified the exact supervisor. The two recognized
+    // predecessors have no resource endpoint but can still be stopped.
+    if data["Config"]["Cmd"][3] != TASK {
+        return Err(Code::Unavailable);
+    }
+    Ok(())
+}
+
 impl Resource {
     fn key(&self) -> String {
         format!("fencel-{:016x}-{:016x}", self.id, self.nonce)
@@ -442,12 +458,7 @@ impl Engine for Docker {
     fn measure(&self, r: &Resource) -> Result<resources::Sample, Code> {
         let data = self.verified(r)?;
         self.policy(r, &data)?;
-        if data["State"]["Status"] != "running"
-            || data["State"]["StartedAt"].as_str() != r.started.as_deref()
-            || data["Config"]["Cmd"][3] != TASK
-        {
-            return Err(Code::Conflict);
-        }
+        check_measurement(&data, r.started.as_deref())?;
         let cid = r.container.as_deref().ok_or(Code::Denied)?;
         let raw = self.command(&[
             "exec",
@@ -895,4 +906,31 @@ fn recovery_endpoint_epoch_distinguishes_replacement_and_rejects_symlinks() {
     fs::remove_file(&path).unwrap();
     let _second = UnixListener::bind(&path).unwrap();
     assert_ne!(engine.endpoint_epoch().unwrap(), epoch);
+}
+
+#[cfg(all(test, feature = "local-runtime"))]
+#[test]
+fn legacy_supervisor_lacks_metrics_only_on_the_expected_running_instance() {
+    let mut data = json!({
+        "State": {"Status": "running", "StartedAt": "original"},
+        "Config": {"Cmd": ["python3", "-I", "-c", LEGACY_TASK]}
+    });
+    assert_eq!(
+        check_measurement(&data, Some("original")),
+        Err(Code::Unavailable)
+    );
+    assert_eq!(
+        check_measurement(&data, Some("restarted")),
+        Err(Code::Conflict)
+    );
+    data["State"]["Status"] = json!("exited");
+    assert_eq!(
+        check_measurement(&data, Some("original")),
+        Err(Code::Conflict)
+    );
+    data["State"]["Status"] = json!("running");
+    data["Config"]["Cmd"][3] = json!(TASK);
+    assert_eq!(check_measurement(&data, Some("original")), Ok(()));
+    data["State"]["StartedAt"] = Value::Null;
+    assert_eq!(check_measurement(&data, None), Err(Code::Conflict));
 }
