@@ -528,3 +528,131 @@ main(None)"#;
         }
     }
 }
+
+#[test]
+fn export_final_partial_reply_from_private_history_without_restarting_compute() {
+    use crate::local::transfer::{Failure, Files, Grant};
+    let (dir, mut run) = setup(Fake::default());
+    let Page::Preview { token, .. } = run
+        .api(71, Op::Review, Some(draft()), key, fixture)
+        .unwrap()
+    else {
+        panic!()
+    };
+    run.api(71, Op::Send { token }, None, key, fixture).unwrap();
+    let mut pulse = |_| Ok(());
+    let op = Files::Reply {
+        id: 71,
+        session: token,
+    };
+    assert!(matches!(
+        run.files(op, &mut pulse, |_| unreachable!()),
+        Err(Failure::Rejected)
+    ));
+    for _ in 0..100 {
+        if let Page::Reply(r) = run
+            .api(
+                71,
+                Op::Read {
+                    session: token,
+                    offset: 0,
+                },
+                None,
+                key,
+                fixture,
+            )
+            .unwrap()
+            && r.text == "partial text"
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run.apply(Action::Stop { id: 71 }).unwrap();
+    for job in run.api_service.workers.drain(..) {
+        job.join().unwrap();
+    }
+    run.apply(Action::Remove { id: 71 }).unwrap();
+    for forged in [
+        Files::Reply {
+            id: 71,
+            session: token ^ 1,
+        },
+        Files::Reply {
+            id: 72,
+            session: token,
+        },
+    ] {
+        assert!(matches!(
+            run.files(forged, &mut pulse, |_| unreachable!()),
+            Err(Failure::Rejected)
+        ));
+    }
+    let page = run.files(op, &mut pulse, |_| unreachable!()).unwrap();
+    assert_eq!(
+        (page.files, page.bytes, page.text.as_str()),
+        (1, 12, "partial text")
+    );
+    let root = dir.path().canonicalize().unwrap().join("output");
+    std::fs::create_dir(&root).unwrap();
+    let page = run
+        .files(
+            Files::Destination { token: page.token },
+            &mut pulse,
+            |import| {
+                assert!(!import);
+                Grant::open(root.clone())
+            },
+        )
+        .unwrap();
+    let target = root.join(&page.target);
+    assert!(!target.exists());
+    let publish = Files::Commit {
+        token: page.token,
+        save_copy: false,
+    };
+    let saved = run.files(publish, &mut pulse, |_| unreachable!()).unwrap();
+    assert!(saved.complete);
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+    let text = std::fs::read_to_string(target.join(format!("claude-{token:016x}.txt"))).unwrap();
+    assert_eq!(text, "partial text");
+    assert!(matches!(
+        run.files(publish, &mut pulse, |_| unreachable!()),
+        Err(Failure::Expired)
+    ));
+    assert_eq!(run.book.get(71).unwrap().phase, Phase::Retained);
+}
+
+#[test]
+fn credential_material_cannot_become_a_model_identifier_or_review_content() {
+    let (_dir, mut run) = setup(Fake::default());
+    for draft in [
+        Draft {
+            model: "sk-ant-synthetic-123456".into(),
+            ..draft()
+        },
+        Draft {
+            model: "synthetic-private-key".into(),
+            ..draft()
+        },
+        Draft {
+            message: "private synthetic-private-key value".into(),
+            ..draft()
+        },
+        Draft {
+            message: "sk-ant-synthetic-123456".into(),
+            ..draft()
+        },
+        Draft {
+            file: "sk-ant-synthetic-123456.txt".into(),
+            ..draft()
+        },
+    ] {
+        assert!(matches!(
+            run.api(71, Op::Review, Some(draft), key, fixture),
+            Err(Fault::Invalid)
+        ));
+        assert!(run.api_service.preview.is_none());
+        assert!(run.store.response_file(71, 0, false).is_err());
+    }
+}

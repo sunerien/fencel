@@ -243,6 +243,31 @@ pub(super) enum Page {
     },
 }
 
+impl Page {
+    pub(super) fn answers(&self, op: Op) -> bool {
+        match (self, op) {
+            (Self::Code { review: None, .. } | Self::List(..), Op::List)
+            | (
+                Self::Code {
+                    review: Some(_), ..
+                },
+                Op::ReviewCode { .. },
+            ) => true,
+            (Self::Archive { record }, Op::Read { session, .. }) => record.session == session,
+            (
+                Self::Session { session: id, .. },
+                Op::Read { session, .. }
+                | Op::Input { session, .. }
+                | Op::Cancel { session, .. }
+                | Op::Start { session }
+                | Op::StartCode { session }
+                | Op::Resize { session, .. },
+            ) => *id == session,
+            _ => false,
+        }
+    }
+}
+
 pub(super) fn filename(id: u64) -> String {
     format!("sessions-{id:016x}.json")
 }
@@ -315,6 +340,12 @@ impl<E: Engine> Runtime<E> {
             .map_err(|_| Fault::Denied)?
             .egress
             == network::Egress::CodeV1;
+        if code
+            && let Some(Payload::Input(text)) = &payload
+            && api::credential_like(text)
+        {
+            return Err(Fault::Invalid);
+        }
         let fresh = code && r.phase == Phase::Running && journal.entries.is_empty();
         let mut grant = None;
         let session = match op {

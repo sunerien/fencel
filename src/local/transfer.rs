@@ -21,6 +21,7 @@ pub(super) const PAGE: usize = 3;
 pub(super) enum Files {
     Import { id: u64, hidden: bool },
     Browse { id: u64, hidden: bool },
+    Reply { id: u64, session: u64 },
     Select { token: u64, index: usize },
     Destination { token: u64 },
     Commit { token: u64, save_copy: bool },
@@ -293,6 +294,7 @@ pub(super) struct Review {
     token: u64,
     started: Instant,
     import: bool,
+    reply: bool,
     grant: Option<Grant>,
     rows: Vec<Item>,
     index: usize,
@@ -303,6 +305,8 @@ pub(super) struct Review {
 pub(super) struct Page {
     pub token: u64,
     pub import: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply: bool,
     pub target: String,
     pub folder: String,
     pub files: usize,
@@ -372,6 +376,7 @@ impl Review {
             token: random().map_err(|_| Failure::Unavailable)?,
             started: Instant::now(),
             import: true,
+            reply: false,
             grant: Some(grant),
             rows,
             index: 0,
@@ -426,6 +431,7 @@ impl Review {
         let mut page = Page {
             token: self.token,
             import: self.import,
+            reply: self.reply,
             count: self.rows.len(),
             index: self.index,
             target: if self.import {
@@ -511,11 +517,35 @@ impl<E: Engine> Runtime<E> {
                         token: random().map_err(|_| Failure::Unavailable)?,
                         started: Instant::now(),
                         import: false,
+                        reply: false,
                         grant: None,
                         rows,
                         index: 0,
                         conflict: false,
                     }
+                }
+            }
+            Files::Reply { id, session } => {
+                let r = self.allowed(id, false)?;
+                let text = self
+                    .history_text(r, session)
+                    .map_err(|_| Failure::Rejected)?;
+                Review {
+                    id,
+                    token: random().map_err(|_| Failure::Unavailable)?,
+                    started: Instant::now(),
+                    import: false,
+                    reply: true,
+                    grant: None,
+                    rows: vec![Item {
+                        path: format!("claude-{session:016x}.txt"),
+                        data: Some(STANDARD.encode(text.as_bytes())),
+                        executable: Some(false),
+                        directory: None,
+                        skip: None,
+                    }],
+                    index: 0,
+                    conflict: false,
                 }
             }
             Files::Cancel => return Err(Failure::Cancelled),
@@ -677,6 +707,7 @@ mod tests {
             token: 1,
             conflict: false,
             import: true,
+            reply: false,
             grant: None,
             index: 1,
             started: Instant::now(),

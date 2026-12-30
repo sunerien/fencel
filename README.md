@@ -67,7 +67,9 @@ In the local build, choose the **Claude Code** network profile and the
 **Assistant** template. Review a trusted project copy and your workspace's
 Code key before approving a paid session. The [interactive terminal](docs/local-runtime.md#interactive-claude-code)
 runs the pinned Linux CLI with native trust and tool prompts. Only API key
-mode is available. Subscription and OAuth login are unsupported.
+mode is available. Subscription and OAuth login are unsupported. Live
+model and account compatibility remains unverified. **Manage key** opens
+the Code reference for the selected slot.
 
 ## Send an independent Claude message
 
@@ -76,7 +78,9 @@ Use **Network settings** to select **Direct** and **Claude API** for a new
 sandbox. Enter your model ID, review the exact message and optional file,
 then choose **Send paid request** only if authorized. Every repeat needs
 a new approval. **Stop generation** preserves partial text. Reopen
-**Claude API** on the same sandbox to inspect prior sessions.
+**Claude API** on the same sandbox to inspect prior sessions. Use
+**Export reply** to review a text-only Mac export, even after compute
+removal. Model access and billing are unverified with real accounts.
 
 ## Manage API keys
 
