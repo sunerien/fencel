@@ -1,3 +1,4 @@
+use super::test_driver::Driver;
 use super::*;
 use crate::{
     local::tests::Fake,
@@ -135,76 +136,6 @@ impl Client {
     }
 }
 
-struct Driver<E> {
-    run: Runtime<E>,
-    controller: UnixDatagram,
-    client: Client,
-    last: u64,
-    ctx: Context,
-    target: Offscreen,
-}
-
-impl<E: Engine> Driver<E> {
-    fn start(root: &Path, engine: E) -> Self {
-        let run = Runtime::open(root, engine).unwrap();
-        let (controller, socket) = UnixDatagram::pair().unwrap();
-        controller
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut client = Client::new(socket).unwrap();
-        client.grant = 33;
-        client.send(Action::Refresh).unwrap();
-        let mut d = Self {
-            run,
-            controller,
-            client,
-            last: 0,
-            ctx: Context::new(theme()),
-            target: Offscreen::new(800., 640., 1.).unwrap(),
-        };
-        d.respond();
-        d
-    }
-    fn respond(&mut self) {
-        serve(
-            &self.controller,
-            &mut self.run,
-            self.client.grant,
-            &mut self.last,
-        )
-        .unwrap();
-        self.ctx.frame(&mut self.target, &mut self.client);
-    }
-    fn click(&mut self, label: &str) {
-        assert!(visible(&self.ctx, label), "missing {label}");
-        click(&mut self.ctx, &mut self.target, &mut self.client, label);
-    }
-    fn step(&mut self, label: &str) {
-        self.click(label);
-        self.respond();
-    }
-    fn choose(&mut self, folder: &Path) {
-        self.click("Project copy");
-        self.click("Choose folder");
-        let req = ipc::receive::<Request>(&self.controller).unwrap();
-        assert_eq!(req.grant, self.client.grant);
-        assert_eq!(req.context, 0);
-        assert!(req.request > self.last);
-        self.last = req.request;
-        let Action::Wizard { op } = req.action else {
-            panic!()
-        };
-        // Substitute only the native folder dialog. The production controller
-        // scans the real directory and binds its descriptor and bytes.
-        creation::reply(&self.controller, &mut self.run, req, op, |import| {
-            assert!(import);
-            Grant::open(folder.into())
-        })
-        .unwrap();
-        self.ctx.frame(&mut self.target, &mut self.client);
-    }
-}
-
 #[test]
 fn allocation_failures_survive_reopen_without_resubmission() {
     for (error, label) in [
@@ -299,6 +230,28 @@ fn live_project_copy_through_wizard_and_reviewed_stop() {
         let cid = d.run.book.get(id).unwrap().container.as_ref().unwrap();
         d.run.engine.command(&["exec",cid,"sh","-ec",
            "test $(cat project/hello.txt) = reviewed && test ! -e project/.env && test ! -e installed"]).unwrap();
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(b"reviewed"));
+        let inside = d
+            .run
+            .engine
+            .command(&["exec", cid, "sha256sum", "project/hello.txt"])
+            .unwrap();
+        assert_eq!(inside.split_whitespace().next(), Some(digest.as_str()));
+        d.step("Files");
+        d.step("Open folder");
+        d.select_file("hello.txt");
+        assert!(visible(&d.ctx, "reviewed"));
+        d.step("Use selected only");
+        let destination = path.join("export");
+        std::fs::create_dir(&destination).unwrap();
+        d.destination(&destination);
+        d.step("Confirm export");
+        assert!(visible(&d.ctx, "Transfer complete"));
+        let copied = destination.join(format!("fencel-{id:016x}/project"));
+        let output = std::fs::read(copied.join("hello.txt")).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(output)), digest);
+        assert_eq!(std::fs::read_dir(copied).unwrap().count(), 1);
         d.step("Terminal");
         assert!(visible(&d.ctx, "Open shell"));
         d.step("Overview");

@@ -1,6 +1,8 @@
 //! One inherited private channel for the local development view. No listeners.
 mod creation;
 mod diagnostics;
+mod files;
+use files::files_panel;
 mod hosts;
 #[cfg(test)]
 pub(super) use hosts::exercise_hosts;
@@ -10,7 +12,11 @@ mod messages;
 mod navigation;
 use navigation::Navigation;
 #[cfg(test)]
+mod file_tests;
+#[cfg(test)]
 mod navigation_tests;
+#[cfg(test)]
+mod test_driver;
 #[cfg(test)]
 mod wizard_tests;
 #[cfg(test)]
@@ -491,7 +497,7 @@ fn serve_selected<E: Engine>(
         && req.generation == run.book.generation
         && req.after == run.book.seq
     {
-        return transfer_reply(socket, run, req, op);
+        return transfer_reply(socket, run, req, op, Grant::pick);
     }
     run.publish = Some(progress(socket, request)?);
     let result = if matches!(
@@ -1186,175 +1192,12 @@ pub(crate) fn view() -> ExitCode {
     }
 }
 
-fn files_panel(ui: &mut Ui<'_>, page: &Page) -> Option<Action> {
-    let token = page.token;
-    let mut choice = None;
-    ui.row()
-        .w_fill()
-        .justify_between()
-        .items_center()
-        .children(|ui| {
-            ui.heading(if page.complete {
-                "Transfer complete"
-            } else if page.import {
-                "Import preview"
-            } else if page.reply {
-                "Export private reply"
-            } else {
-                "Workspace files"
-            });
-            if ui
-                .button(if page.complete || page.error.is_some() {
-                    "Back to sandboxes"
-                } else {
-                    "Cancel"
-                })
-                .outline()
-                .clicked()
-            {
-                choice = Some(Action::Refresh)
-            }
-        });
-    if let Some(error) = page.error {
-        let hint = match error {
-            Failure::Rejected => {
-                "Transfer refused. Check file types, access, reserved names and size limits."
-            }
-            Failure::Conflict => {
-                "Target already exists. No files were overwritten. Use a new folder or workspace."
-            }
-            Failure::Expired => "The selection expired. Start a new preview.",
-            Failure::Unavailable => {
-                "Check the local engine and volume owner, then start a new preview."
-            }
-            Failure::DiskFull => {
-                "Storage full. Free space on the destination, then review and retry."
-            }
-            Failure::UnknownOutcome => {
-                "Publication unconfirmed. Inspect the destination before retrying."
-            }
-            Failure::Cancelled => "Transfer cancelled. No files were published.",
-        };
-        ui.text(hint);
-        return choice;
-    }
-    let files = if page.files == 1 { "file" } else { "files" };
-    let bytes = if page.bytes == 1 { "byte" } else { "bytes" };
-    ui.text(format!(
-        "{} {files}   /   {} {bytes}   /   {} skipped",
-        page.files, page.bytes, page.skipped
-    ))
-    .mono()
-    .text_sm();
-    if page.import {
-        ui.text(format!(
-            "This Mac · {}   →   Linux · /workspace/project",
-            page.folder
-        ));
-    } else if page.reply {
-        ui.text("Private Mac history · Reply text only · No prompt or workspace files");
-        if page.folder.is_empty() {
-            ui.text("Choose a folder on this Mac");
-        } else {
-            ui.text(format!("This Mac · {}/{}", page.folder, page.target));
-        }
-    } else if page.folder.is_empty() {
-        ui.text("Linux · /workspace   →   This Mac · Choose a folder");
-    } else {
-        ui.text(format!(
-            "Linux · /workspace   →   This Mac · {}/{}",
-            page.folder, page.target
-        ));
-    }
-    if page.complete {
-        return choice;
-    }
-    if page.conflict {
-        ui.text("The destination exists. Keep it and export a separate copy.");
-        if ui.button("Save separate copy").primary().clicked() {
-            choice = Some(Action::Files {
-                op: Files::Commit {
-                    token,
-                    save_copy: true,
-                },
-            });
-        }
-        return choice;
-    }
-    ui.row().w_fill().gap(14).items_stretch().children(|ui| {
-        panel(ui, |ui| {
-            if page.count == 0 {
-                ui.text("Empty folder").muted();
-            }
-            let start = page.index / transfer::PAGE * transfer::PAGE;
-            for (n, name) in page.names.iter().enumerate() {
-                let index = start + n;
-                let button = ui.button(name).small();
-                if (if index == page.index {
-                    button.primary()
-                } else {
-                    button.outline()
-                })
-                .clicked()
-                {
-                    choice = Some(Action::Files {
-                        op: Files::Select { token, index },
-                    })
-                }
-            }
-            ui.row().gap(8).children(|ui| {
-                if start > 0 && ui.button("Previous").small().clicked() {
-                    choice = Some(Action::Files {
-                        op: Files::Select {
-                            token,
-                            index: start - 1,
-                        },
-                    })
-                }
-                if start + transfer::PAGE < page.count && ui.button("Next").small().clicked() {
-                    choice = Some(Action::Files {
-                        op: Files::Select {
-                            token,
-                            index: start + transfer::PAGE,
-                        },
-                    })
-                }
-            });
-        });
-        panel(ui, |ui| {
-            ui.text("Plain text preview").font_semibold();
-            ui.text(&page.selected).text_sm().muted();
-            ui.text(&page.text).mono().text_sm();
-        });
-    });
-    if page.files > 0 {
-        let label = if page.import {
-            "Confirm import"
-        } else if page.folder.is_empty() {
-            "Choose destination"
-        } else {
-            "Confirm export"
-        };
-        if ui.button(label).primary().clicked() {
-            let op = if !page.import && page.folder.is_empty() {
-                Files::Destination { token }
-            } else {
-                Files::Commit {
-                    token,
-                    save_copy: false,
-                }
-            };
-            choice = Some(Action::Files { op })
-        }
-    }
-    choice
-}
-
 fn transfer_reply<E: Engine>(
     socket: &UnixDatagram,
     run: &mut Runtime<E>,
     req: Request,
     op: Files,
+    pick: impl Fn(bool) -> Result<Grant, Failure>,
 ) -> io::Result<()> {
     let mut response = Snapshot {
         request: req.request,
@@ -1400,7 +1243,7 @@ fn transfer_reply<E: Engine>(
         Files::Import { id, .. } | Files::Browse { id, .. } | Files::Reply { id, .. } => Some(id),
         _ => run.review.as_ref().map(|r| r.id),
     };
-    let page = run.files(op, &mut pulse, Grant::pick);
+    let page = run.files(op, &mut pulse, pick);
     trace.finish(
         &run.store,
         Kind::Transfer,
@@ -1478,7 +1321,13 @@ mod transfer_tests {
         assert!(visible(&ctx, "1 file   /   0 bytes   /   0 skipped"));
         assert!(visible(&ctx, "<html>inert</html>"));
         assert!(!visible(&ctx, "Confirm export"));
-        click(&mut ctx, &mut target, &mut client, "Choose destination");
+        assert!(!visible(&ctx, "Confirm full export"));
+        click(
+            &mut ctx,
+            &mut target,
+            &mut client,
+            "Export whole workspace…",
+        );
         assert_eq!(
             ipc::receive::<Request>(&server).unwrap().action,
             Action::Files {
