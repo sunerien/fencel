@@ -188,7 +188,8 @@ pub(super) struct Manager {
 pub(super) fn permitted(action: Action) -> bool {
     !matches!(
         action,
-        Action::Api { .. }
+        Action::Desktop { .. }
+            | Action::Api { .. }
             | Action::Credential { .. }
             | Action::Network { .. }
             | Action::Execution {
@@ -197,7 +198,7 @@ pub(super) fn permitted(action: Action) -> bool {
             }
             | Action::Create { profile: 1.., .. }
             | Action::Create {
-                template: Template::Assistant,
+                template: Template::Assistant | Template::Desktop,
                 ..
             }
     )

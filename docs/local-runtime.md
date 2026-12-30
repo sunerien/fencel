@@ -16,7 +16,8 @@ The optional settings panel can test a saved route without granting the guest
 network access. [Keychain references](adr/0005-local-credentials.md) support an
 explicit offline delivery check. A separate [Claude API profile](adr/0007-claude-messages.md)
 enables individually approved paid messages. A distinct [Claude Code profile](adr/0008-claude-code.md)
-supports the interactive CLI. Desktop access remains disabled.
+supports the interactive CLI. The optional local [Linux desktop](adr/0014-private-desktop.md)
+opens in its own CPUI window. The prototype and mock mode cannot grant access.
 
 The **Hosts** settings also support a [verified SSH target](adr/0009-ssh-hosts.md).
 Launch with a working local engine. Only the Development template and offline
@@ -85,6 +86,10 @@ never pulls an image or resolves a tag.
    Progress shows actual journal stages and elapsed time. A missing or
    mismatched image requires operator installation and a fresh review.
 4. Check **Overview**, then enter **Terminal** or **Files**.
+   For a running local Desktop sandbox choose **Open desktop**. The view
+   expires in four minutes. **Allow input** lasts up to 60 seconds.
+   **Release input** or Esc stops control. A fresh attachment is read only.
+   Use Dillo for local static pages and the main **Files** tab for transfers.
    **Resources** shows target measurements, remaining time and active work.
    New compute exits at the first of **Stop**, five minutes of inactivity
    or the 15-minute creation deadline. Closing the window leaves the guest

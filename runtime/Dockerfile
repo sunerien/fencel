@@ -17,3 +17,12 @@ RUN --mount=type=bind,source=bash.apk,target=/bash.apk apk --repositories-file /
 USER 10001:10001
 COPY --chmod=0755 claude /usr/local/bin/claude
 COPY LICENSE.md /usr/local/share/doc/claude/LICENSE.md
+
+FROM dev AS desktop
+USER root
+RUN --mount=type=bind,source=desktop,target=/desktop \
+    apk --repositories-file /dev/null verify /desktop/*.apk && \
+    apk --repositories-file /dev/null add --no-cache --no-network /desktop/*.apk && \
+    mkdir -p /usr/local/share/fencel && chmod 0555 /usr/local/share/fencel
+COPY --chmod=0444 desktop.py jwmrc start.html desktop-notices.md /usr/local/share/fencel/
+USER 10001:10001

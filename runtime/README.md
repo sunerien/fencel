@@ -4,7 +4,7 @@
 
 ## Support matrix
 
-Both 0.1.0 targets run on native **Linux ARM64** Docker engines. The
+All three 0.1.0 targets run on native **Linux ARM64** Docker engines. The
 [shared catalog](templates.json) records the Alpine 3.25.1 base by digest,
 tool versions, input URLs and reference manifests from local verification.
 The desktop client checks the Mac architecture for its simulation. The
@@ -15,12 +15,13 @@ Do not enable emulation to bypass the check.
 | --- | --- | --- |
 | dev | Git 2.56.1, Python 3.14.11, ripgrep 16.0.0, Tini 0.19.0 | Offline shell and scripts |
 | assistant | dev plus Bash 5.3.9 and Claude Code 2.1.358 for Linux ARM64 musl | [Interactive Code](../docs/local-runtime.md#interactive-claude-code) with explicit approval. Build checks stay offline |
+| desktop | dev plus TigerVNC, JWM, XTerm, Xfe, Dillo and libseccomp | [Linux desktop](../docs/adr/0014-private-desktop.md) on a selected local engine only |
 
 Prebuilding moves tool installation and verification out of task startup.
 This costs storage and requires explicit rebuilds for security fixes.
 Project dependencies belong to each task's workspace. The native Claude
-executable needs no Node runtime. Neither template includes a graphical
-desktop, model credentials or an API client service.
+executable needs no Node runtime. None of the templates include model
+credentials or an API client service.
 
 ## Reproduce a build
 
@@ -40,6 +41,7 @@ three failed pulls stops the build. Local builds without the flag use ECR.
 ```sh
 python3 -I -B -m unittest discover -s runtime
 python3 -I -B runtime/image.py dev target/runtime-dev
+python3 -I -B runtime/image.py desktop target/runtime-desktop
 ```
 
 For a local opt-in build after reviewing the terms below, run
@@ -50,7 +52,8 @@ python3 -I -B runtime/image.py assistant target/runtime-assistant
 
 The host fetches pinned inputs and Trivy's vulnerability database. A
 pre-populated directory passed as `--cache DIR` can supply `apks/<filename>`
-and, for assistant, `claude.tgz` and `bash.apk` with the same checksum verification. Keep the
+plus `desktop/<filename>` for desktop or `claude.tgz` and `bash.apk` for
+assistant, all with the same checksum verification. Keep the
 base image and scanner database available separately. Alpine mirrors may
 retire packages. Restore the original verified inputs or review a new
 version when this happens. Never silently substitute a newer package.
@@ -62,6 +65,12 @@ version when this happens. Never silently substitute a newer package.
   Bash package. Review its GPL terms before any distribution. The development
   stage remains unchanged. APK checks signatures during offline installation. The optional npm
   archive is hashed before extracting just its executable and license.
+- The [desktop lock](desktop.sha256) adds the signed packages for a local
+  Linux desktop. Compare [component terms](desktop-notices.md) with each
+  package. The builder checks installed versions, license strings and
+  architecture, and adds the exact upstream recipe links to the generated
+  notices. Retain those notices alongside the SBOM. Complete the license
+  and source review before any external distribution.
 - BuildKit receives a temporary allowlisted context. No project checkout,
   home directory, keys or secret build arguments are needed. Installation
   runs without network access. A synthetic marker in the host environment
@@ -77,7 +86,8 @@ version when this happens. Never silently substitute a newer package.
 - `scan.json` must match the saved configuration, include Alpine package
   inventory and contain no HIGH or CRITICAL findings, including unfixed
   ones. `sbom.cdx.json` is the CycloneDX inventory. CI retains only these
-  reports and the build record for dev. Keep raw archives, logs, caches
+  reports and the build record for dev and desktop plus the generated desktop
+  notices. Keep raw archives, logs, caches
   and BuildKit metadata local. Only use results from a successful run.
 
 ## Runtime contract

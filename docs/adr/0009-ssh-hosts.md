@@ -2,8 +2,8 @@
 
 Proposed for [#15](https://github.com/sunerien/fencel/issues/15). This extends
 [ADR 0001](0001-local-sandbox.md). It uses the merged lifecycle, reviewed
-file copies, isolation checks and session protocol. Outstanding desktop and
-other work on #7 and #9 stays separate. The local engine remains the startup
+file copies, isolation checks and session protocol. The [Linux desktop](0014-private-desktop.md)
+remains local only. The local engine remains the startup
 target. No new daemon or cloud provisioning is required.
 
 ## Decision

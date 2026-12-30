@@ -4,6 +4,14 @@
   "base": "public.ecr.aws/docker/library/alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e",
   "packages": "https://cdn.alpinelinux.org/v3.25/",
   "tools": "Python 3.14.11 · Git 2.56.1 · ripgrep 16.0.0 · Tini 0.19.0",
+  "desktop": {
+    "tigervnc": ["1.16.2-r1", "GPL-2.0-or-later"],
+    "jwm": ["2.4.6-r2", "MIT"],
+    "dillo": ["3.3.0-r3", "GPL-3.0-or-later"],
+    "xfe": ["2.1.7-r0", "GPL-2.0-only"],
+    "xterm": ["413-r0", "MIT"],
+    "libseccomp": ["2.6.2-r0", "LGPL-2.1-or-later"]
+  },
   "bash": {
     "source": "main/aarch64/bash-5.3.9-r2.apk",
     "sha256": "f66ab988732e7c6bcf2c109515be8ea88b36fa78b496a1b84aa014a2da774569"
@@ -15,10 +23,12 @@
   },
   "referenceDigests": {
     "dev": "sha256:127f83aaa297329fcd535cc2cbc2230e1a3a3044e92781f3e7ecdcb9128cbbd4",
-    "assistant": "sha256:b6b628a0d63aa0d54af99ea8b36b5449b58fb38115ac23b6931f8555593e763e"
+    "assistant": "sha256:b6b628a0d63aa0d54af99ea8b36b5449b58fb38115ac23b6931f8555593e763e",
+    "desktop": "sha256:032620aa1eb8aa733a02e4b2e624431cfb25d0eba8311372cbe591684ac639e0"
   },
   "localConfigDigests": {
     "dev": "sha256:7dda154000d5ee3fe3f033bbae12bb3e33f951f75c113fc5604a2a04690bfa73",
-    "assistant": "sha256:332008f69cd4e5f073ff94e84442b908cbc61ca4e4b0791897cf9c3e9db2aa27"
+    "assistant": "sha256:332008f69cd4e5f073ff94e84442b908cbc61ca4e4b0791897cf9c3e9db2aa27",
+    "desktop": "sha256:4fd73482c47475cab87d36b5e57a8de73f59b667bedbd85dbd05aae9d1e38653"
   }
 }

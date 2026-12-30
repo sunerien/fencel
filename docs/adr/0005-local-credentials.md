@@ -41,8 +41,10 @@ returns raw input or Keychain error text to the view.
    accepts 16–512 ASCII letters, digits, dots, underscores or hyphens and
    rejects the known subscription token prefix. Local validation cannot
    prove the issuer, account, billing status or validity of an opaque string.
-2. Create a sandbox with guest access off. **Independent API** accepts both
-   templates. **Claude Code key** requires the assistant template. Creating
+2. Create a sandbox with guest access off. For this offline check
+   **Independent API** accepts Development or Assistant. **Claude Code key**
+   requires Assistant. Desktop never receives the key, since guest
+   applications can run outside the controller's command journal. Creating
    a sandbox, saving a profile or loading a page never injects a credential.
 3. Choose **Review delivery** and verify the ID, role and profile. Confirm
    within 30 seconds, then approve the native prompt within two minutes

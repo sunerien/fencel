@@ -5,7 +5,7 @@
 Fencel is a macOS GUI Alpha for creating and inspecting Linux sandboxes.
 The default window simulates a workspace. The optional Docker build runs
 commands and interactive shells in a local Linux sandbox after isolation
-checks. It also supports reviewed file copies.
+checks. It supports reviewed file copies and an optional Linux desktop.
 
 ## Try the GUI
 
@@ -52,6 +52,16 @@ selected engine. Confirm to remove those containers while retaining every
 workspace. See [resource limits and recovery](docs/adr/0010-resource-limits.md)
 before separately deleting any volume.
 
+## Open a Linux desktop
+
+Install the verified **Desktop** image on the selected local engine. Choose
+**Desktop** during creation, then **Open desktop** on the running sandbox.
+The [CPUI viewer](docs/adr/0014-private-desktop.md) starts read only. Choose
+**Allow input** to control Linux windows for up to one minute. Press Esc to
+release input. **Detach** leaves the guest running under its time limits.
+Use **Files** in the main window for reviewed copies. The guest browser
+supports static pages and local previews, with no direct internet access.
+
 ## Use a trusted Linux host
 
 In the local build, open **Hosts** and choose **Add SSH host**. Compare
@@ -94,7 +104,8 @@ identities out of these fields.
 - **Review delivery** authorizes one offline check in the displayed sandbox.
   The controller, Keychain, Docker transport, receiving process and principals
   with equivalent access may see the key. Do not authorize delivery to
-  untrusted code. Use a fresh sandbox for delivery after command execution.
+  untrusted code. Use a fresh Development or Assistant sandbox after
+  command execution. Desktop sandboxes cannot receive credentials.
   The check cannot establish provider access.
 - **Replace key** changes future sessions. **Review revocation** lists the
   affected sandbox and profile before local deletion. The next check needs
@@ -115,8 +126,7 @@ recovery and verification.
 
 ## Development
 
-The unsigned build does not support untrusted workloads or
-an interactive guest desktop yet. Check the
+Use the unsigned build only with trusted workloads. Check the
 [architecture](docs/adr/0001-local-sandbox.md) and [threat model](docs/security-v1.md)
 before changing those boundaries.
 

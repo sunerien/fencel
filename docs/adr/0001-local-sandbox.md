@@ -150,8 +150,9 @@ Choose a restricted [RFB](https://www.rfc-editor.org/rfc/rfc6143) stream
 inside an authenticated controller transport. A guest-only display endpoint
 connects through the execution adapter. No published VNC port. RFB provides
 frame updates and pointer and key events. WebRTC adds signaling and media
-negotiation. A browser-based VNC viewer would add a web surface. Actual
-decoder performance and compatibility remain unverified.
+negotiation. A browser-based VNC viewer would add a web surface.
+The [local implementation and measurements](0014-private-desktop.md) cover
+the restricted profile on one supported ARM64 target.
 
 1. [Display transport and runtime #29](https://github.com/sunerien/fencel/issues/29).
    Validate pixel format, dimensions, rectangle bounds, encoding and decoded
@@ -170,7 +171,7 @@ decoder performance and compatibility remain unverified.
 ## Acceptance boundary
 
 The selected local route passed the [limited experiment](../../experiments/adr-0001/README.md).
-No claim extends to a signed installation, a real interactive Linux desktop,
+That experiment did not test a signed installation, a real interactive Linux desktop,
 production controller restart, remote hosts, provider login or safe execution
 of arbitrary hostile workloads. The online profile requires verified
 enforcement in #10 including direct IP, private destinations, IPv6, DNS, UDP,

@@ -902,6 +902,14 @@ mod live {
     #[test]
     #[ignore = "requires a verified local image and a disposable Docker volume"]
     fn copy_modify_export_after_remove() {
+        copy_modify_export(Template::Dev);
+    }
+    #[test]
+    #[ignore = "requires a verified local Desktop image and a disposable Docker volume"]
+    fn desktop_copy_modify_export_after_remove() {
+        copy_modify_export(Template::Desktop);
+    }
+    fn copy_modify_export(template: Template) {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let source = base.join("selected");
@@ -916,7 +924,7 @@ mod live {
             profile: 0,
             id,
             name: Workspace::Studio,
-            template: Template::Dev,
+            template,
         })
         .unwrap();
         let r = rt.book.get(id).unwrap().clone();

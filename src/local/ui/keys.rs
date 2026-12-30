@@ -184,7 +184,7 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Fault>) -> Option<Actio
             ui.text(if slot.purpose() == Purpose::Code {
                 "Review paid access in Claude Code. Stop the session before revoking its key."
             } else {
-                "Offline delivery requires a fresh sandbox. Review paid messages in Claude API."
+                "Offline delivery needs fresh Development or Assistant compute. Review paid messages in Claude API."
             })
             .text_sm();
         }

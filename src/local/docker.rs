@@ -29,6 +29,7 @@ quota,period=map(int,limit('cpu').split())
 assert 0<quota<=period
 "#;
 
+#[derive(Clone)]
 pub(super) struct Docker {
     binary: String,
     socket: String,
@@ -40,8 +41,23 @@ fn deadline(r: &Resource) -> String {
     r.created.saturating_add(900_000).to_string()
 }
 
+fn leased(source: &Value) -> bool {
+    if source == TASK {
+        return true;
+    }
+    // Preserve the first lease-aware supervisor. Its resource endpoint and
+    // API stream protocol are identical. It predates desktop activity.
+    #[cfg(feature = "local-runtime")]
+    if let Some(text) = source.as_str() {
+        use sha2::{Digest, Sha256};
+        return format!("{:x}", Sha256::digest(text.as_bytes()))
+            == "3e764b5e993aa156226f6b52fe861b16156adfb3717c9e91b65b23f14d1cd7ab";
+    }
+    false
+}
+
 fn task_matches(cmd: &Value, r: &Resource) -> bool {
-    if cmd == &json!(["python3", "-I", "-c", TASK, deadline(r)])
+    if (leased(&cmd[3]) && cmd == &json!(["python3", "-I", "-c", cmd[3], deadline(r)]))
         || cmd == &json!(["python3", "-I", "-c", LEGACY_TASK])
     {
         return true;
@@ -68,7 +84,7 @@ fn check_measurement(data: &Value, started: Option<&str>) -> Result<(), Code> {
     }
     // policy() already verified the exact supervisor. The two recognized
     // predecessors have no resource endpoint but can still be stopped.
-    if data["Config"]["Cmd"][3] != TASK {
+    if !leased(&data["Config"]["Cmd"][3]) {
         return Err(Code::Unavailable);
     }
     Ok(())
@@ -298,6 +314,43 @@ impl Docker {
             .map(|s| s.trim().to_owned())
             .map_err(|_| Code::InvalidState)
     }
+    #[cfg(feature = "local-runtime")]
+    pub(super) fn display_command(
+        &self,
+        r: &Resource,
+        epoch: &str,
+        size: &str,
+    ) -> Result<Command, Code> {
+        if self.remote()
+            || self.endpoint_epoch()? != epoch
+            || r.template != Template::Desktop
+            || r.image != Template::Desktop.config()
+            || r.phase != Phase::Running
+            || self.volume_info(r)?.is_none()
+        {
+            return Err(Code::Denied);
+        }
+        let data = self.verified(r)?;
+        self.policy(r, &data)?;
+        check_measurement(&data, r.started.as_deref())?;
+        if data["State"]["Running"] != true || self.endpoint_epoch()? != epoch {
+            return Err(Code::Denied);
+        }
+        let mut command = self.client();
+        command.args([
+            "exec",
+            "-i",
+            "--user",
+            "10001:10001",
+            r.container.as_deref().ok_or(Code::Denied)?,
+            "/usr/bin/python3",
+            "-I",
+            "-B",
+            "/usr/local/share/fencel/desktop.py",
+            size,
+        ]);
+        Ok(command)
+    }
     fn label(&self, r: &Resource) -> String {
         format!(
             "v1:{}:{}:{}",
@@ -421,8 +474,8 @@ impl Docker {
             return Err(Code::Denied);
         }
         checks.engine_info(info, remote, start)?;
-        for template in [Template::Dev, Template::Assistant] {
-            if remote && template == Template::Assistant {
+        for template in [Template::Dev, Template::Assistant, Template::Desktop] {
+            if remote && template != Template::Dev {
                 continue;
             }
             let start = Instant::now();
@@ -501,7 +554,7 @@ impl Engine for Docker {
         Ok(format!("{:x}", Sha256::digest(epoch.as_bytes())))
     }
     #[cfg(feature = "local-runtime")]
-    fn diagnostic_engine(&self) -> Option<&Docker> {
+    fn docker_engine(&self) -> Option<&Docker> {
         Some(self)
     }
     #[cfg(feature = "local-runtime")]
@@ -617,7 +670,7 @@ impl Engine for Docker {
         let data = self.verified(r)?;
         self.policy(r, &data)?;
         let mut cmd = self.api_document(r)?;
-        cmd.arg(if data["Config"]["Cmd"][3] == TASK {
+        cmd.arg(if leased(&data["Config"]["Cmd"][3]) {
             "lifetime"
         } else {
             "legacy-lifetime"
@@ -981,6 +1034,16 @@ fn legacy_supervisor_lacks_metrics_only_on_the_expected_running_instance() {
     data["State"]["Status"] = json!("running");
     data["Config"]["Cmd"][3] = json!(TASK);
     assert_eq!(check_measurement(&data, Some("original")), Ok(()));
+    let previous=TASK.replace(
+        "            elif req == {\"op\": \"desktop-input\"}:\n                lease.last_active = boot_time()\n                response = {\"active\": True}\n", "");
+    assert_ne!(previous, TASK);
+    data["Config"]["Cmd"][3] = json!(previous);
+    assert_eq!(check_measurement(&data, Some("original")), Ok(()));
+    data["Config"]["Cmd"][3] = json!(previous + " ");
+    assert_eq!(
+        check_measurement(&data, Some("original")),
+        Err(Code::Unavailable)
+    );
     data["State"]["StartedAt"] = Value::Null;
     assert_eq!(check_measurement(&data, None), Err(Code::Conflict));
 }

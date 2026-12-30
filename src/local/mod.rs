@@ -4,6 +4,8 @@ mod api;
 #[cfg(feature = "local-runtime")]
 mod credentials;
 #[cfg(feature = "local-runtime")]
+pub(crate) mod desktop;
+#[cfg(feature = "local-runtime")]
 pub(crate) mod doctor;
 #[cfg(feature = "local-runtime")]
 mod execution;
@@ -61,6 +63,10 @@ fn random() -> Result<u64, Code> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 enum Action {
+    #[cfg(feature = "local-runtime")]
+    Desktop {
+        id: u64,
+    },
     #[cfg(feature = "local-runtime")]
     Wizard {
         op: wizard::Op,
@@ -318,7 +324,7 @@ trait Engine {
     #[cfg(feature = "local-runtime")]
     fn endpoint_epoch(&self) -> Result<String, Code>;
     #[cfg(feature = "local-runtime")]
-    fn diagnostic_engine(&self) -> Option<&Docker> {
+    fn docker_engine(&self) -> Option<&Docker> {
         None
     }
     #[cfg(feature = "local-runtime")]
@@ -399,6 +405,8 @@ type Publisher = Box<dyn Fn(&Book)>;
 
 struct Runtime<E> {
     #[cfg(feature = "local-runtime")]
+    display: desktop::Service,
+    #[cfg(feature = "local-runtime")]
     hosts: remote::Manager,
     #[cfg(feature = "local-runtime")]
     cleanup: Option<resources::Plan>,
@@ -460,6 +468,8 @@ impl<E: Engine> Runtime<E> {
         }
         Ok(Self {
             #[cfg(feature = "local-runtime")]
+            display: desktop::Service::default(),
+            #[cfg(feature = "local-runtime")]
             hosts: remote::Manager::default(),
             #[cfg(feature = "local-runtime")]
             cleanup: None,
@@ -503,6 +513,10 @@ impl<E: Engine> Runtime<E> {
             r.operation = seq;
         }
         r.phase = phase;
+        #[cfg(feature = "local-runtime")]
+        if phase != Phase::Running {
+            self.display.revoke(Some(id));
+        }
         let operation = r.operation;
         self.book.seq = seq;
         self.book.events.push(Event {
@@ -561,7 +575,8 @@ impl<E: Engine> Runtime<E> {
         self.check()?;
         match action {
             #[cfg(feature = "local-runtime")]
-            Action::Doctor { .. }
+            Action::Desktop { .. }
+            | Action::Doctor { .. }
             | Action::Wizard { .. }
             | Action::Resources { .. }
             | Action::Host { .. }

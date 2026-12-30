@@ -268,6 +268,9 @@ pub(super) fn serve<E: Engine>(
         } else {
             remote::Op::List
         };
+        if matches!(op, remote::Op::Use { .. }) {
+            run.display.revoke(None);
+        }
         let trace = Trace::new(req.context, request);
         let mut page = if op.checking() {
             let timeout = socket.read_timeout()?;
@@ -515,7 +518,18 @@ fn serve_selected<E: Engine>(
         return transfer_reply(socket, run, req, op, Grant::pick);
     }
     run.publish = Some(progress(socket, request)?);
-    let result = if matches!(
+    let result = if let Action::Desktop { id } = req.action {
+        clear_reviews(run);
+        if req.context == 0
+            && req.generation == run.book.generation
+            && req.after == run.book.seq
+            && diagnostics::clean(&req)
+        {
+            run.open_desktop(id)
+        } else {
+            Err(Code::Denied)
+        }
+    } else if matches!(
         req.action,
         Action::Create { .. } | Action::Stop { .. } | Action::Remove { .. }
     ) {
@@ -645,6 +659,7 @@ fn controller() -> Result<(), Code> {
         }
         let served = match &mut run {
             Ok(runtime) => {
+                runtime.display.reap();
                 notify_disconnect(&server, runtime)?;
                 serve(&server, runtime, grant, &mut last)
             }

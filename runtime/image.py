@@ -4,9 +4,9 @@ import argparse
 import concurrent.futures
 import gzip
 import hashlib
+import io
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import shutil
@@ -15,6 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CATALOG = json.loads((HERE / "templates.json").read_text())
@@ -133,18 +134,76 @@ def dockerfile(source):
     return recipe.replace(header, f"FROM {source} AS dev", 1)
 
 
-def prepare(context, assistant, cache, base):
-    apks = context / "apks"
-    apks.mkdir()
+def locked_inputs(context, target):
+    if target not in ("dev", "assistant", "desktop"):
+        raise ValueError("unknown template")
     items = []
-    for line in (HERE / "packages.sha256").read_text().splitlines():
-        checksum, source = line.split()
-        items.append((CATALOG["packages"] + source, apks / Path(source).name, checksum))
-    cli = CATALOG["claude"]
-    if assistant:
+    locks = [("packages.sha256", "apks")]
+    if target == "desktop":
+        locks.append(("desktop.sha256", "desktop"))
+    for lock, directory in locks:
+        for line in (HERE / lock).read_text().splitlines():
+            checksum, source = line.split()
+            if not re.fullmatch(r"(?:main|community)/aarch64/[A-Za-z0-9_.+-]+\.apk", source):
+                raise ValueError("invalid APK location")
+            items.append(
+                (CATALOG["packages"] + source, context / directory / Path(source).name, checksum)
+            )
+    if target == "assistant":
+        cli = CATALOG["claude"]
         shell = CATALOG["bash"]
         items.append((CATALOG["packages"] + shell["source"], context / "bash.apk", shell["sha256"]))
         items.append((cli["source"], context / "claude.tgz", cli["sha256"]))
+    return items
+
+
+def desktop_versions(packages):
+    components = CATALOG["desktop"]
+    if len(packages) != len(components) or {p["name"] for p in packages} != set(components):
+        raise ValueError("missing desktop component")
+    versions = []
+    for pkg in packages:
+        if pkg["arch"] != "aarch64" or [pkg["version"], pkg["license"]] != components[pkg["name"]]:
+            raise ValueError("unexpected desktop component")
+        versions.append(f"{pkg['name']} {pkg['version']}")
+    return versions
+
+
+def desktop_notices(context, items):
+    """Read only the bounded control record of each checksum-verified APK."""
+    lines = [(HERE / "desktop-notices.md").read_text().rstrip(), ""]
+    for source, path, _ in items:
+        if path.parent.name != "desktop":
+            continue
+        with gzip.open(path, "rb") as archive:
+            header = io.BytesIO(archive.read(65536))
+        with tarfile.open(fileobj=header, mode="r:", ignore_zeros=True) as tar:
+            member = next(item for item in tar if item.name == ".PKGINFO")
+            if not member.isfile() or member.size > 32768:
+                raise ValueError("invalid package record")
+            info = dict(
+                line.split(" = ", 1)
+                for line in tar.extractfile(member).read().decode().splitlines()
+                if " = " in line
+            )
+        name, version, origin = (info[k] for k in ("pkgname", "pkgver", "origin"))
+        if (
+            f"{name}-{version}.apk" != path.name
+            or info["arch"] not in ("noarch", "aarch64")
+            or not re.fullmatch("[0-9a-f]{40}", info["commit"])
+            or not re.fullmatch("[A-Za-z0-9_.+-]+", origin)
+        ):
+            raise ValueError("package identity mismatch")
+        repo = source.split("/")[-3]
+        recipe = f"https://gitlab.alpinelinux.org/alpine/aports/-/blob/{info['commit']}/{repo}/{origin}/APKBUILD"
+        lines.append(f"- [{name} {version}]({recipe}) — {info['license']}")
+    (context / "desktop-notices.md").write_text("\n".join(lines) + "\n")
+
+
+def prepare(context, target, cache, base):
+    items = locked_inputs(context, target)
+    for _, dest, _ in items:
+        dest.parent.mkdir(exist_ok=True)
     print("Download locked inputs", flush=True)
     if cache:
         for _, dest, _ in items:
@@ -155,7 +214,7 @@ def prepare(context, assistant, cache, base):
     print("Verify checksums", flush=True)
     for _, dest, checksum in items:
         verify(dest, checksum)
-    if assistant:
+    if target == "assistant":
         with tarfile.open(context / "claude.tgz") as archive:
             for name in ("claude", "LICENSE.md"):
                 member = archive.getmember("package/" + name)
@@ -164,7 +223,16 @@ def prepare(context, assistant, cache, base):
                 with (context / name).open("wb") as out:
                     shutil.copyfileobj(archive.extractfile(member), out)
     (context / "Dockerfile").write_text(dockerfile(base))
-    (context / ".dockerignore").write_text("*\n!apks/\n!bash.apk\n!claude\n!LICENSE.md\n")
+    allow = ["*", "!apks/"]
+    if target == "assistant":
+        allow += ["!bash.apk", "!claude", "!LICENSE.md"]
+    if target == "desktop":
+        desktop_notices(context, items)
+        allow += ["!desktop/", "!desktop-notices.md"]
+        for name in ("desktop.py", "jwmrc", "start.html"):
+            shutil.copyfile(HERE / name, context / name)
+            allow.append("!" + name)
+    (context / ".dockerignore").write_text("\n".join(allow) + "\n")
 
 
 DOCKER = ["docker"]
@@ -304,6 +372,27 @@ def smoke(identity, owner, assistant):
     return versions
 
 
+def desktop_smoke(identity, owner):
+    def run(*command):
+        return docker("run", "--rm", *options(owner), identity, *command, timeout=50)
+
+    installed = run(
+        "apk",
+        "query",
+        "--installed",
+        "--format",
+        "json",
+        "--fields",
+        "name,version,license,arch",
+        *CATALOG["desktop"],
+    )
+    versions = desktop_versions(json.loads(installed))
+    result = run("python3", "-I", "-B", "-c", (HERE / "check_desktop.py").read_text())
+    if result != "desktop checks passed":
+        raise ValueError("incomplete desktop checks")
+    return versions
+
+
 def validate_scan(report, expected):
     if report["Metadata"]["ImageID"] != expected:
         raise ValueError("scan identity mismatch")
@@ -358,7 +447,7 @@ def main():
         raise SystemExit("Install Trivy before building")
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=["dev", "assistant"])
+    parser.add_argument("target", choices=["dev", "assistant", "desktop"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--cache", type=Path, help="read predownloaded inputs with checksum checks")
     parser.add_argument(
@@ -380,7 +469,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         context = Path(tmp)
         base = prefetch() if args.prefetch_base else CATALOG["base"]
-        prepare(context, assistant, args.cache, base)
+        prepare(context, args.target, args.cache, base)
+        if args.target == "desktop":
+            shutil.copyfile(context / "desktop-notices.md", args.output / "desktop-notices.md")
         binary_hash = None
         if assistant:
             with (context / "claude").open("rb") as binary:
@@ -393,6 +484,8 @@ def main():
     print("Test owner", owner, flush=True)
     try:
         versions = smoke(identity, owner, assistant)
+        if args.target == "desktop":
+            versions.extend(desktop_smoke(identity, owner))
         archive = args.output / "image.tar"
         docker("image", "save", "-o", archive, identity)
         config = check_archive(archive, marker)
@@ -416,6 +509,13 @@ def main():
         "versions": versions,
         "packagesSha256": hashlib.sha256((HERE / "packages.sha256").read_bytes()).hexdigest(),
     }
+    if args.target == "desktop":
+        report["desktopPackagesSha256"] = hashlib.sha256(
+            (HERE / "desktop.sha256").read_bytes()
+        ).hexdigest()
+        report["desktopNoticesSha256"] = hashlib.sha256(
+            (args.output / "desktop-notices.md").read_bytes()
+        ).hexdigest()
     if assistant:
         report["binarySha256"] = binary_hash
         report["bashSha256"] = CATALOG["bash"]["sha256"]

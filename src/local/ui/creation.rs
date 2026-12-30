@@ -115,8 +115,9 @@ impl Client {
             for (t, label) in [
                 (Template::Dev, "Development"),
                 (Template::Assistant, "Assistant"),
+                (Template::Desktop, "Desktop"),
             ] {
-                if !local && t == Template::Assistant {
+                if !local && t != Template::Dev {
                     ui.button(label).small().outline().disabled(true);
                 } else if settings::choice(ui, label, self.template == t) {
                     self.template = t;
@@ -350,10 +351,10 @@ pub(super) fn confirm(
             project,
         } => {
             ui.heading("Confirm sandbox");
-            let template = if template == Template::Assistant {
-                "Assistant"
-            } else {
-                "Development"
+            let template = match template {
+                Template::Assistant => "Assistant",
+                Template::Dev => "Development",
+                Template::Desktop => "Desktop",
             };
             ui.row().gap(16).items_center().children(|ui| {
                 ui.text(format!("{name:?} · {template}")).font_semibold();
@@ -435,7 +436,7 @@ pub(super) fn confirm(
             ui.heading("Stop this sandbox?");
             ui.text(format!("{target} · {id:016x}")).mono();
             ui.text(sessions(page.work)).font_semibold();
-            ui.text("Stops all processes and active sessions. Unsaved work may be lost. Workspace files stay on this host.");
+            ui.text("Stops all processes, including desktop apps. Save work before stopping. Workspace files stay on this host.");
             ("Confirm stop", "Keep running")
         }
     };

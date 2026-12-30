@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<JWM>
+  <RootMenu onroot="123" height="30">
+    <Program label="Terminal">/usr/bin/xterm -fa "DejaVu Sans Mono" -fs 10</Program>
+    <Program label="Browser">/usr/bin/python3 -I -B /usr/local/share/fencel/desktop.py browser</Program>
+    <Program label="Workspace files">/usr/bin/xfe /workspace</Program>
+    <Separator/>
+    <Restart label="Restart window manager"/>
+  </RootMenu>
+  <Desktops width="1" height="1">
+    <Background type="gradient">#183D42:#235C59</Background>
+  </Desktops>
+  <WindowStyle>
+    <Font>DejaVu Sans Bold-10</Font>
+    <Width>3</Width>
+    <Height>26</Height>
+    <Foreground>#DFEBEB</Foreground>
+    <Background>#406365</Background>
+    <Active><Foreground>#FFFFFF</Foreground><Background>#11695D</Background></Active>
+  </WindowStyle>
+  <TrayStyle>
+    <Font>DejaVu Sans Bold-10</Font>
+    <Foreground>#FFFFFF</Foreground>
+    <Background>#162F37</Background>
+    <Active><Foreground>#FFFFFF</Foreground><Background>#147568</Background></Active>
+  </TrayStyle>
+  <MenuStyle>
+    <Font>DejaVu Sans-10</Font>
+    <Foreground>#142C35</Foreground>
+    <Background>#F4F7F6</Background>
+    <Active><Foreground>#FFFFFF</Foreground><Background>#11695D</Background></Active>
+  </MenuStyle>
+  <Tray x="0" y="-1" height="36" autohide="off">
+    <TrayButton label="  Fencel  ">root:1</TrayButton>
+    <TrayButton label="  Terminal  ">exec:/usr/bin/xterm -fa "DejaVu Sans Mono" -fs 10</TrayButton>
+    <TrayButton label="  Files  ">exec:/usr/bin/xfe /workspace</TrayButton>
+    <TrayButton label="  Browser  ">exec:/usr/bin/python3 -I -B /usr/local/share/fencel/desktop.py browser</TrayButton>
+    <TaskList maxwidth="195"/>
+    <Clock format="%H:%M"/>
+  </Tray>
+  <FocusModel>click</FocusModel>
+  <Key mask="A" key="Tab">nextstacked</Key>
+  <Key mask="AS" key="Tab">prevstacked</Key>
+  <Key mask="A" key="F4">close</Key>
+  <Key mask="A" key="F10">maximize</Key>
+</JWM>
