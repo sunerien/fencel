@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -101,7 +102,38 @@ def fetch(item):
     )
 
 
-def prepare(context, assistant, cache):
+def base_sources():
+    repository = "public.ecr.aws/docker/library/alpine"
+    digest = CATALOG["base"].removeprefix(repository + "@")
+    if not re.fullmatch("sha256:[a-f0-9]{64}", digest):
+        raise ValueError("expected a pinned Alpine digest")
+    return [
+        f"{repo}@{digest}"
+        for repo in (repository, "docker.io/library/alpine", "mirror.gcr.io/library/alpine")
+    ]
+
+
+def prefetch():
+    for source in base_sources():
+        print("Pull pinned base", source, flush=True)
+        try:
+            docker("pull", "--platform", PLATFORM, source, timeout=120)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        require_native(docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", source))
+        return source
+    raise RuntimeError("all pinned Alpine sources failed")
+
+
+def dockerfile(source):
+    recipe = (HERE / "Dockerfile").read_text()
+    header = "FROM " + CATALOG["base"] + " AS dev"
+    if source not in base_sources() or not recipe.startswith(header + "\n"):
+        raise ValueError("base digest drift")
+    return recipe.replace(header, f"FROM {source} AS dev", 1)
+
+
+def prepare(context, assistant, cache, base):
     apks = context / "apks"
     apks.mkdir()
     items = []
@@ -131,18 +163,15 @@ def prepare(context, assistant, cache):
                     raise ValueError("expected regular package member")
                 with (context / name).open("wb") as out:
                     shutil.copyfileobj(archive.extractfile(member), out)
-    dockerfile = (HERE / "Dockerfile").read_text()
-    if dockerfile.splitlines()[0] != "FROM " + CATALOG["base"] + " AS dev":
-        raise ValueError("base digest drift")
-    (context / "Dockerfile").write_text(dockerfile)
+    (context / "Dockerfile").write_text(dockerfile(base))
     (context / ".dockerignore").write_text("*\n!apks/\n!bash.apk\n!claude\n!LICENSE.md\n")
 
 
 DOCKER = ["docker"]
 
 
-def docker(*args, **kwargs):
-    return subprocess.check_output([*DOCKER, *args], timeout=600, **kwargs).decode().strip()
+def docker(*args, timeout=600, **kwargs):
+    return subprocess.check_output([*DOCKER, *args], timeout=timeout, **kwargs).decode().strip()
 
 
 def manifest_digest(metadata, archive, config):
@@ -332,6 +361,9 @@ def main():
     parser.add_argument("target", choices=["dev", "assistant"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--cache", type=Path, help="read predownloaded inputs with checksum checks")
+    parser.add_argument(
+        "--prefetch-base", action="store_true", help="try digest-matched Alpine mirrors"
+    )
     args = parser.parse_args()
     endpoint = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
     if (
@@ -347,7 +379,8 @@ def main():
     marker = secrets.token_hex(24).encode()
     with tempfile.TemporaryDirectory() as tmp:
         context = Path(tmp)
-        prepare(context, assistant, args.cache)
+        base = prefetch() if args.prefetch_base else CATALOG["base"]
+        prepare(context, assistant, args.cache, base)
         binary_hash = None
         if assistant:
             with (context / "claude").open("rb") as binary:
@@ -373,7 +406,8 @@ def main():
     report = {
         "target": args.target,
         "version": CATALOG["version"],
-        "base": CATALOG["base"],
+        "base": base,
+        "catalogBase": CATALOG["base"],
         "configDigest": config,
         "manifestDigest": manifest,
         "manifestSource": source,

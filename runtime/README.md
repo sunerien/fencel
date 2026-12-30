@@ -30,6 +30,13 @@ DOCKER_CONTEXT overrides. Use an empty output path for each run. The
 [workflow](../.github/workflows/ci.yml) pins the Linux ARM64 scanner
 archive by SHA-256. Run from the repository root.
 
+CI passes `--prefetch-base` to try public ECR, Docker Hub and the Google
+mirror in order when a pull fails or times out. Every source must supply
+the catalog's exact Alpine manifest for Linux ARM64. The builder writes
+the selected source only in its temporary Dockerfile and records it in
+`build.json` as `base` alongside `catalogBase`. A platform mismatch or
+three failed pulls stops the build. Local builds without the flag use ECR.
+
 ```sh
 python3 -I -B -m unittest discover -s runtime
 python3 -I -B runtime/image.py dev target/runtime-dev
