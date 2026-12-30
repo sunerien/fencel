@@ -148,6 +148,7 @@ fn unreviewed_or_expired_hosts_are_never_trusted() {
     );
     assert!(catalog(&store).unwrap().is_empty());
     hosts.review = Some(Review {
+        before: vec![],
         token: 3,
         at: 0,
         change: Change::Save(Target {
@@ -238,7 +239,7 @@ fn live_ssh() {
     assert_eq!(preview.pin, env::var("FENCEL_TEST_PIN").unwrap());
     ui::exercise_hosts(d.clone(), &preview.pin);
     assert!(matches!(
-        ssh::Link::connect(1, &d, "wrong"),
+        ssh::Link::connect(1, &d, "wrong", &mut || false),
         Err(Fault::Changed)
     ));
     let host = preview.selected;
@@ -254,7 +255,8 @@ fn live_ssh() {
         },
     );
     let selection = Op::Use { id: host };
-    assert!(call(&mut hosts, Op::Test { id: host }).version.is_some());
+    let verified = call(&mut hosts, Op::Test { id: host });
+    assert!(verified.version.is_some() && verified.verified_limits);
     assert_eq!(hosts.id(), 0);
     call(&mut hosts, selection);
     if !d.proxy.is_empty() {
@@ -410,4 +412,63 @@ fn network_remote_userinfo_is_rejected_before_private_serialization() {
         assert_eq!(d.validate(), Err(Fault::Invalid));
         assert!(serde_json::to_string(&d).is_err());
     }
+}
+
+#[test]
+fn a_host_removal_never_commits_over_a_concurrent_edit() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state")).unwrap();
+    let mut bytes = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    bytes.extend([7; 32]);
+    let mut targets = [Target {
+        id: 17,
+        draft: draft(),
+        key: STANDARD.encode(bytes),
+        removed: false,
+    }];
+    store.write_json(HOSTS, &targets, 16384).unwrap();
+    let mut manager = Manager::default();
+    let review = manager.handle(&store, Op::Remove { id: 17 }, None);
+    let op = Op::Confirm {
+        token: review.token.unwrap(),
+    };
+    targets[0].draft.alias = "Updated".into();
+    store.write_json(HOSTS, &targets, 16384).unwrap();
+    assert_eq!(
+        manager.handle(&store, op, None).fault,
+        Some(Fault::Conflict)
+    );
+    let saved = catalog(&store).unwrap();
+    assert!(!saved[0].removed);
+    assert_eq!(saved[0].draft.alias, "Updated");
+    assert_eq!(
+        manager.handle(&store, op, None).fault,
+        Some(Fault::Conflict)
+    );
+}
+
+#[test]
+fn cancelled_host_checks_stop_before_querying_the_engine_or_opening_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("fixture.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let path = socket.to_str().unwrap();
+    let mut seen = 0;
+    let mut cancel = || {
+        seen += 1;
+        true
+    };
+    assert!(matches!(
+        Docker::connect_with("/usr/bin/true", path, &mut cancel),
+        Err(Code::Unavailable)
+    ));
+    let engine = Docker::configured("/usr/bin/true", path).unwrap();
+    let root = temp.path().join("state");
+    assert!(matches!(
+        Runtime::open_with(&root, engine, &mut cancel),
+        Err(Code::Unavailable)
+    ));
+    assert_eq!(seen, 2);
+    assert!(!root.join(FILE).exists());
 }

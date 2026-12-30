@@ -13,7 +13,7 @@ pub(super) struct Driver<E> {
 impl<E: Engine> Driver<E> {
     pub(super) fn start(root: &Path, engine: E) -> Self {
         let run = Runtime::open(root, engine).unwrap();
-        let (controller, socket) = UnixDatagram::pair().unwrap();
+        let (controller, socket) = channel().unwrap();
         controller
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();

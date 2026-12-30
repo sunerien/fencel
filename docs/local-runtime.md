@@ -31,10 +31,27 @@ to return to the list and **Open** with the workspace ID to inspect one row.
 
 ## Launch
 
-Use a trusted Docker CLI and local Unix socket. Review the selected paths
-before starting the controller. This example is for Kiri on Apple Silicon.
-The socket must be a real socket at the supplied absolute path. Do not point
-it at a remote forwarding service.
+When both engine variables are absent, run
+`cargo run --locked --offline --features local-runtime -- --local` and
+review the engine paths in the native dialog. The default action is
+**Cancel**. Choose only a trusted installation with a running Linux ARM64
+engine and an actual local Unix socket. Each selection lasts one launch.
+
+| Choice | Docker CLI | Unix socket |
+| --- | --- | --- |
+| Kiri | `/Applications/Kiri.app/Contents/Resources/bin/docker` | `~/.kiri/run/docker.sock` |
+| Docker Desktop | `/Applications/Docker.app/Contents/Resources/bin/docker` | `~/.docker/run/docker.sock` |
+
+A preset identifies candidate paths. Its presence says nothing about the
+installed engine, image store or isolation capabilities. Fencel never
+chooses an alternative after a failed check. An existing journal stays
+bound to its original socket and engine ID. Reopen on the original engine
+to recover those workspaces.
+
+For other installations, supply both absolute paths. Setting either variable
+suppresses the chooser, including when a value is missing or invalid.
+Do not point the socket at a remote forwarding service. For example, use
+the following commands with Kiri.
 
 ```sh
 export FENCEL_DOCKER_BIN="$HOME/.kiri/bin/docker"
@@ -95,6 +112,35 @@ request number with **Diagnostics**. A review expires after three minutes
 or a change to its host or journal. An accepted operation can continue
 after the window closes. See [lifecycle recovery](adr/0012-lifecycle-recovery.md)
 for interrupted creation, uncertain ownership and cleanup.
+
+## Settings
+
+Use **Settings** to configure a host or return to the next sandbox without
+editing a configuration file.
+
+1. **Hosts** lists saved SSH aliases. Check the active host in the header.
+   Verify a new
+   fingerprint independently, then choose **Test host**. **Use host**
+   switches the target. The SSH host has its own offline-only profile and
+   separate connection check. **Use Local** returns to this Mac.
+2. In **Network settings**, choose a route. Enter only a proxy origin.
+   The editor masks input and displays the parsed address separately.
+   Use **Test on Mac** on a diagnostic route to check connectivity.
+   Editing makes the earlier result stale. **Check remote support** checks
+   compatibility only. The remote connection test runs under **Hosts**.
+3. Review any sandbox IDs that will keep the old revision. **Save revision**
+   creates an immutable local profile without testing it. **Use for next
+   sandbox** returns to creation. Running sandboxes keep their policy.
+   On a version conflict, reload and compare the current revision before
+   reapplying edits. No previous profile is overwritten.
+4. **Credentials** manages separate Keychain references per workspace
+   slot and role. Check the affected profiles and sandboxes before replacement
+   or revocation. Enter values only in the native secure dialog. The view
+   receives reference metadata. Remove the original key at the provider
+   separately. **Back to sandboxes** returns to the wizard.
+5. Select the saved route and matching template, then **Review sandbox**.
+   A successful check never authorizes a model request. See the
+   [network guide](adr/0013-network-preflight.md) for HTTPS proxy keys.
 
 ## Diagnostics
 

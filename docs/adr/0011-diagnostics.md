@@ -28,6 +28,13 @@ for its two Claude roles. A reference cannot prove that a key works.
 Unavailable checks are skipped. The doctor never installs dependencies,
 fixes permissions, changes proxies, edits SSH settings or sends prompts.
 
+Preview pages show up to three events alongside all checks. **Older** and
+**Newer** move within the same frozen set. **Save locally** includes all
+events in that set, regardless of the visible page. Both endpoints of the
+inherited channel reserve space for a complete 4096-byte protocol message,
+including on macOS hosts with smaller default datagram buffers. The message
+limit and rejection of oversized requests are unchanged.
+
 ## Connection checks
 
 A normal run has no public network traffic. To test a connection, open
@@ -50,6 +57,7 @@ text. Diagnostics never execute a suggested command.
 | Example in a redacted report | Interpretation and recovery |
 | --- | --- |
 | `Configuration` | Check both absolute engine paths in the launch instructions. |
+| `Isolation` or `Gateway` | Check sandbox limits, mounts and the selected policy. Successful CONNECT or TLS checks cannot clear a policy failure. |
 | `Daemon` | The selected socket or daemon is unavailable. Start that engine and reopen the GUI. |
 | `Permission` or `Ssh.Permission` | Verify the selected user's socket access, SSH agent and forwarding permission. Keep the socket private. |
 | `Image(dev)` with a warning | Load the pinned Development image and verify the catalog ID. |

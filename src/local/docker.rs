@@ -140,8 +140,15 @@ impl Docker {
         Self::connect(&var("FENCEL_DOCKER_BIN")?, &var("FENCEL_DOCKER_SOCKET")?)
     }
     pub(super) fn connect(binary: &str, socket: &str) -> Result<Self, Code> {
+        Self::connect_with(binary, socket, &mut || false)
+    }
+    pub(super) fn connect_with(
+        binary: &str,
+        socket: &str,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, Code> {
         let mut d = Self::configured(binary, socket)?;
-        d.engine = d.identity()?;
+        d.engine = d.identity(cancel)?;
         Ok(d)
     }
     pub(super) fn configured(binary: &str, socket: &str) -> Result<Self, Code> {
@@ -169,9 +176,12 @@ impl Docker {
         }
         Ok(meta)
     }
-    fn identity(&self) -> Result<String, Code> {
+    fn identity(&self, cancel: &mut dyn FnMut() -> bool) -> Result<String, Code> {
         self.endpoint()?;
-        let info = self.command(&["info", "--format", "{{.ID}}/{{.OSType}}/{{.Architecture}}"])?;
+        let info = self.query(
+            &["info", "--format", "{{.ID}}/{{.OSType}}/{{.Architecture}}"],
+            cancel,
+        )?;
         let id = info
             .strip_suffix("/linux/aarch64")
             .or_else(|| info.strip_suffix("/linux/arm64"))
@@ -192,7 +202,46 @@ impl Docker {
         cmd
     }
     pub(super) fn command(&self, args: &[&str]) -> Result<String, Code> {
-        self.controlled(args, &mut || false, docker_failure)
+        self.query(args, &mut || false)
+    }
+    pub(super) fn query(
+        &self,
+        args: &[&str],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<String, Code> {
+        self.controlled(args, cancel, docker_failure)
+    }
+    /// A disposable capability check for an explicitly tested SSH host.
+    /// The command uses the same health predicate as a real sandbox and no project volume.
+    #[cfg(feature = "local-runtime")]
+    pub(super) fn test_offline(&self, cancel: &mut impl FnMut() -> bool) -> Result<(), Code> {
+        self.controlled(
+            &[
+                "run",
+                "--rm",
+                "--pull=never",
+                "--platform=linux/arm64",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--memory=512m",
+                "--cpus=1",
+                "--pids-limit=64",
+                "--log-driver=none",
+                "--tmpfs",
+                &format!("/workspace:{TEMP}"),
+                Template::Dev.config(),
+                "python3",
+                "-I",
+                "-B",
+                "-c",
+                HEALTH,
+            ],
+            cancel,
+            docker_failure,
+        )
+        .map(|_| ())
     }
     fn controlled(
         &self,
@@ -399,7 +448,8 @@ impl Docker {
         let cid = r.container.as_deref().ok_or(Code::Conflict)?;
         let raw = call(&["container", "inspect", "--format", "{{json .}}", cid])?;
         let data = self.validate_inspect(r, &raw)?;
-        self.policy(r, &data)?;
+        self.policy(r, &data)
+            .map_err(|_| Code::IsolationUnavailable)?;
         if data["State"]["Running"] != true
             || data["State"]["StartedAt"].as_str() != r.started.as_deref()
         {
@@ -706,8 +756,8 @@ impl Engine for Docker {
         ]);
         Ok(cmd)
     }
-    fn context(&self) -> Result<String, Code> {
-        if self.identity()? != self.engine {
+    fn context_with(&self, cancel: &mut dyn FnMut() -> bool) -> Result<String, Code> {
+        if self.identity(cancel)? != self.engine {
             return Err(Code::Denied);
         }
         Ok(match self.target {

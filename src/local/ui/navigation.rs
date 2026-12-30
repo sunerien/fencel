@@ -55,7 +55,7 @@ impl Snapshot {
 }
 
 impl Navigation {
-    fn go(&mut self, page: Destination) {
+    pub(super) fn go(&mut self, page: Destination) {
         if page.id() != self.page.id() {
             self.terminal = None;
             self.api = None;
@@ -188,6 +188,7 @@ impl Client {
         self.pending = false;
         self.nav.request = None;
         self.nav.interrupted = true;
+        self.targets.discard();
         self.messages = messages::View::default();
         self.terminal = terminal::State::default();
         self.drafts = settings::Drafts::default();
@@ -525,15 +526,7 @@ impl Client {
             return self.details(ui, row);
         }
         if self.nav.page == Destination::Settings || self.state.generation == 0 {
-            ui.heading("Execution settings");
-            ui.text("Use a trusted local engine. A host switch leaves existing tasks on the original host.");
-            let action = self.setup(ui, local);
-            if local {
-                ui.text("Network revisions and Keychain permissions apply separately. Guests start without direct egress.");
-            } else {
-                ui.text("SSH supports offline Development workspaces. Switch to Local for Keychain and paid sessions.");
-            }
-            return action;
+            return self.setup(ui, local);
         }
         let mut action = None;
         ui.row()
@@ -626,24 +619,62 @@ impl Client {
     }
 
     fn setup(&self, ui: &mut Ui<'_>, local: bool) -> Option<Action> {
+        ui.heading("Execution settings");
+        ui.text(if local {
+            "Manage this Mac and select defaults for your next sandbox."
+        } else {
+            "SSH supports offline Development sandboxes. Switch to Local for Keychain and model access."
+        }).muted();
+
+        let revision = if local { self.next.0 } else { 0 };
         let mut action = None;
-        ui.row().items_center().gap(8).children(|ui| {
-            if self.state.generation != 0 {
-                if ui.button("Hosts").outline().clicked() {
-                    action = Some(Action::Host {
-                        op: remote::Op::List,
+        panel(ui, |ui| {
+            let mut row = |title: &str, detail: &str, label: &str, command: Action| {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(14)
+                    .children(|ui| {
+                        ui.column().gap(4).children(|ui| {
+                            ui.text(title).font_semibold();
+                            ui.text(detail).text_sm().muted();
+                        });
+                        if ui.button(label).outline().clicked() {
+                            action = Some(command);
+                        }
                     });
-                }
-                if local && ui.button("Network settings").outline().clicked() {
-                    action = Some(NetOp::load(self.next.0));
-                }
-                if local && ui.button("Credentials").outline().clicked() {
-                    action = Some(keys::open(self.name));
+            };
+            if self.state.generation != 0 {
+                row(
+                    "Execution host",
+                    "Verify SSH identities. Switching leaves tasks on their original host.",
+                    "Hosts",
+                    Action::Host {
+                        op: remote::Op::List,
+                    },
+                );
+                if local {
+                    row(
+                        &format!("Network profile · r{revision}"),
+                        "Test a route or save a revision. Guests have no direct egress.",
+                        "Network settings",
+                        NetOp::load(revision),
+                    );
+                    row(
+                        &format!("Keychain · {:?}", self.name),
+                        "Manage API and Claude Code keys. Review affected sandboxes first.",
+                        "Credentials",
+                        keys::open(self.name),
+                    );
                 }
             }
-            if ui.button("Diagnostics").primary().clicked() {
-                action = Some(diagnostics::open(if local { self.next.0 } else { 0 }));
-            }
+            row(
+                "Health checks",
+                "Inspect permissions and connectivity. Preview a redacted report.",
+                "Diagnostics",
+                diagnostics::open(revision),
+            );
         });
         action
     }

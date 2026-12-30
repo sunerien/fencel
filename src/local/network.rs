@@ -261,7 +261,10 @@ pub(super) fn serialize_endpoint<S: serde::Serializer>(
     serializer.serialize_str(endpoint)
 }
 
-fn parse_proxy(endpoint: &str) -> Option<(&str, u16)> {
+pub(super) fn parse_proxy(endpoint: &str) -> Option<(&str, u16)> {
+    if endpoint.to_ascii_lowercase().contains("sk-ant-") {
+        return None;
+    }
     let secure = endpoint.starts_with("https://");
     let authority = endpoint
         .strip_prefix("http://")

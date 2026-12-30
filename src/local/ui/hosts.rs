@@ -9,6 +9,7 @@ pub(super) struct State {
     editing: Option<u64>,
     form: remote::Draft,
     port: String,
+    rejected_proxy: bool,
 }
 
 fn action(op: Op) -> Action {
@@ -31,7 +32,13 @@ fn hint(f: Fault) -> &'static str {
         Fault::Incompatible => {
             "Requires Ed25519, Linux ARM64, Python 3.10+ and Docker API 1.41 or newer."
         }
-        Fault::MissingImage => "Install the pinned Development image on the target first.",
+        Fault::Cancelled => "Host check cancelled. No connection or host changes were saved.",
+        Fault::Isolation => {
+            "Host connected. Check read-only storage, cgroup v2 limits and a loopback-only guest network."
+        }
+        Fault::MissingImage => {
+            "Development image unavailable by the pinned config ID. Check the installed build and image store."
+        }
         Fault::Stale => {
             "Connection interrupted. Results are unknown. Reconnect to query existing work."
         }
@@ -54,12 +61,20 @@ impl State {
         self.active = page.active;
         self.alias = page.alias.clone();
         if page.fault.is_none() {
-            self.editing = None;
+            self.discard();
         }
     }
 
-    fn edit(&mut self, id: u64, draft: remote::Draft) {
+    pub(super) fn discard(&mut self) {
+        self.editing = None;
+        self.rejected_proxy = false;
+        self.port.clear();
+        self.form = remote::Draft::default();
+    }
+
+    pub(super) fn edit(&mut self, id: u64, draft: remote::Draft) {
         self.editing = Some(id);
+        self.rejected_proxy = false;
         self.port = draft.port.to_string();
         self.form = draft;
     }
@@ -75,24 +90,30 @@ impl State {
             ("SSH host or IP", &mut self.form.host, 180),
             ("Port", &mut self.port, 5),
             ("SSH user", &mut self.form.user, 32),
-            ("Target HTTP proxy", &mut self.form.proxy, 207),
         ] {
             ui.row().w_fill().gap(12).items_center().children(|ui| {
                 ui.text(label).font_medium();
                 ui.text_input(field).aria_label(label).max_length(max);
             });
         }
+        if !settings::proxy_input(ui, "Target HTTP proxy", &mut self.form.proxy, 207) {
+            self.rejected_proxy = true;
+        } else if !self.form.proxy.is_empty() {
+            self.rejected_proxy = false;
+        }
         ui.text("Leave proxy blank for direct checks. Use http://host:port without credentials.");
         ui.text("Use a trusted Linux ARM64 host. Docker access can grant full control of it.")
             .font_medium();
         ui.text("SSH agent only · No agent forwarding · /var/run/docker.sock")
             .muted();
-        let route = self.form.profile();
-        if let Err(problem) = route.remote_route() {
-            ui.text(problem.hint()).text_sm();
-        } else if route.proxy_tls() {
-            ui.text("Remote checks support an HTTP proxy without credentials.")
+        if self.rejected_proxy {
+            ui.text("Proxy address cleared. Enter a host and port without credentials.")
                 .text_sm();
+            if ui.button("Use direct checks").small().outline().clicked() {
+                self.rejected_proxy = false;
+            }
+        } else if let Some(hint) = self.draft().field_error() {
+            ui.text(hint).text_sm();
         } else if ui.button("Review host key").primary().clicked() {
             return Some(action(Op::Review { id }));
         }
@@ -185,6 +206,12 @@ impl State {
                         "Verified   ·   {v}   ·   Python 3.10+   ·   Development"
                     ));
                 }
+                if page.verified_limits {
+                    ui.text(
+                        "Verified · Loopback only · Read-only root · CPU, memory and PID limits",
+                    )
+                    .text_sm();
+                }
                 if let Some(r) = &page.probe {
                     ui.text(format!(
                         "Target check   ·   {:?}   ·   HTTP {}",
@@ -215,6 +242,7 @@ impl State {
                         }
                     }
                 }
+                ui.text("Test runs an offline disposable container without project mounts. Use connects without testing limits.").text_sm().muted();
                 let mut next = None;
                 ui.row().gap(8).children(|ui| {
                     if ui.button("Test host").outline().clicked() {
@@ -342,6 +370,7 @@ pub(in crate::local) fn exercise_hosts(d: remote::Draft, pin: &str) {
     press!("Hosts");
     click(&mut ctx, &mut target, &mut client, "Add SSH host");
     client.targets.edit(0, d);
+    ctx.frame(&mut target, &mut client);
     press!("Review host key");
     assert_eq!(client.state.hosts.as_ref().unwrap().pin, pin);
     press!("Confirm verified key");
@@ -397,8 +426,9 @@ mod tests {
         serve(&server, &mut run, 0, &mut last).unwrap();
         ctx.frame(&mut target, &mut client);
         click(&mut ctx, &mut target, &mut client, "Add SSH host");
-        assert!(visible(&ctx, "Review host key"));
-        click(&mut ctx, &mut target, &mut client, "Review host key");
+        assert!(!visible(&ctx, "Review host key"));
+        // A forged submission must also fail when it skips the form guard.
+        client.send(action(Op::Review { id: 0 })).unwrap();
         serve(&server, &mut run, 0, &mut last).unwrap();
         ctx.frame(&mut target, &mut client);
         assert!(visible(&ctx, hint(Fault::Invalid)));

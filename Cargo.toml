@@ -11,7 +11,7 @@ license = "Apache-2.0"
 
 [features]
 local-runtime = [
-    "dep:base64", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation",
+    "rustix/net", "dep:base64", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation",
     "dep:security-framework", "dep:sha2", "dep:zeroize", "dep:vte", "dep:vt100",
 ]
 

@@ -22,7 +22,7 @@ host-side path below replaces the disabled proxy credential selector.
    revision for a future creation. Existing workspaces keep their own
    revisions. Use **Previous** to recover a working configuration or select
    r0 for offline operation. A saved profile grants no direct guest network.
-4. To authenticate to an HTTPS proxy, select **Proxy SecretRef**, **System
+4. To authenticate to an HTTPS proxy, select **Use a Keychain proxy key**, **System
    CA** and one attempt without bypass. Save the revision. Choose **Set
    proxy key** and enter `user:password` only in the native secure field.
    Use visible ASCII, at most 512 bytes, a nonempty user without a colon
@@ -53,7 +53,10 @@ carries the separately verified inner TLS connection across the outer one.
 
 The Mac Keychain service `dev.fencel.local.proxy.v1` scopes the account
 by installation generation, revision and exact endpoint digest. The
-controller sends the approved value on a bounded private pipe, separate
+controller checks for concurrent changes across a native replacement or
+removal dialog. An intervening edit requires a fresh confirmation. A
+connection test reads the key only after approval. The controller sends
+the approved value on a bounded private pipe, separate
 from JSON. [Basic authentication](https://www.rfc-editor.org/rfc/rfc7617)
 is used only on the verified outer CONNECT. The short-lived worker and
 the selected proxy can read it. A compromised host or proxy remains a

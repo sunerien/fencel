@@ -16,11 +16,35 @@ pub(super) fn reply<E: Engine>(
     slot: SecretRef,
     op: Op,
 ) -> io::Result<()> {
+    let vault = platform::system();
+    reply_with(
+        socket,
+        run,
+        req,
+        slot,
+        op,
+        vault
+            .as_ref()
+            .map(|v| v as &dyn credentials::Vault)
+            .map_err(|e| *e),
+        platform::prompt,
+    )
+}
+
+pub(super) fn reply_with<E: Engine>(
+    socket: &UnixDatagram,
+    run: &mut Runtime<E>,
+    req: Request,
+    slot: SecretRef,
+    op: Op,
+    vault: Result<&dyn credentials::Vault, Fault>,
+    prompt: impl FnOnce(SecretRef, Change) -> Result<Option<credentials::Key>, Fault>,
+) -> io::Result<()> {
     let timeout = socket.read_timeout()?;
     socket.set_read_timeout(Some(Duration::from_millis(1)))?;
     let trace = Trace::new(req.context, req.request);
-    let outcome = platform::system().and_then(|vault| {
-        run.credential(&vault, slot, op, platform::prompt, &mut || {
+    let outcome = vault.and_then(|vault| {
+        run.credential(vault, slot, op, prompt, &mut || {
             settings::cancelled(socket, &req)
         })
     });

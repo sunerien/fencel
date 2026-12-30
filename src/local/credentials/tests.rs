@@ -87,7 +87,7 @@ use crate::local::tests::Fake;
 use std::cell::RefCell;
 
 #[derive(Default)]
-struct Memory(RefCell<Option<Key>>);
+pub(in crate::local) struct Memory(RefCell<Option<Key>>);
 impl Vault for Memory {
     fn read(&self, _: &str) -> ResultOf<Option<Key>> {
         Ok(self.0.borrow().clone())
@@ -733,4 +733,22 @@ fn network_proxy_key_accounts_are_separate_from_providers_and_revisions() {
     };
     assert_ne!(account, proxy::account(1, 1, &changed));
     assert!(!account.contains("proxy.example.test"));
+}
+
+#[test]
+fn proxy_edits_reject_changes_while_the_secure_dialog_is_open() {
+    let (_dir, mut run) = fixture();
+    let profile = proxy_fixture(&mut run);
+    let vault = Memory::default();
+    for intent in [proxy::Intent::Store, proxy::Intent::Remove] {
+        for previous in [None, Some(Key::new(b"user:original".to_vec()))] {
+            vault.0.replace(previous);
+            let result = run.proxy_key(&vault, 1, &profile, intent, |_, _, _| {
+                vault.0.replace(Some(Key::new(b"user:concurrent".to_vec())));
+                Ok((intent == proxy::Intent::Store).then(|| Key::new(b"user:edited".to_vec())))
+            });
+            assert!(matches!(result, Err(network::Problem::Stale)));
+            assert!(vault.0.borrow().as_ref().unwrap().as_slice() == b"user:concurrent");
+        }
+    }
 }
