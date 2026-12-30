@@ -171,9 +171,18 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Code>) -> Option<Action
             action = cmd(Op::Preview)
         }
     });
+    let location = if p.context == 0 {
+        "This Mac".to_string()
+    } else {
+        format!("SSH · {:016x}", p.context)
+    };
+    let seconds = p.timestamp / 1000;
     ui.text(format!(
-        "Context {:016x}   /   r{}   /   {} UTC ms",
-        p.context, p.revision, p.timestamp
+        "{location}   /   r{}   /   Checked {:02}:{:02}:{:02} UTC",
+        p.revision,
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
     ))
     .mono()
     .muted();
@@ -247,7 +256,22 @@ pub(super) fn panel(ui: &mut Ui<'_>, page: &Result<Page, Code>) -> Option<Action
             op: remote::Op::List,
         })
     }
-    for status in [Status::Fail, Status::Warn, Status::Pass, Status::Skipped] {
+    let groups = [Status::Fail, Status::Warn, Status::Pass, Status::Skipped];
+    ui.row().gap(18).children(|ui| {
+        for status in groups {
+            let count = p.checks.0.iter().filter(|r| r.status == status).count();
+            let color = match status {
+                Status::Fail if count != 0 => 0xa93228,
+                Status::Warn if count != 0 => 0x86520c,
+                Status::Pass if count != 0 => 0x11695d,
+                _ => 0x53636a,
+            };
+            ui.text(format!("{count} {status:?}"))
+                .font_semibold()
+                .text_color(Color::hex(color));
+        }
+    });
+    for status in groups {
         for r in p.checks.0.iter().filter(|r| r.status == status) {
             ui.column()
                 .w_fill()
@@ -322,6 +346,21 @@ mod tests {
     }
 
     #[test]
+    fn private_channel_accepts_exactly_the_protocol_budget_in_both_directions() {
+        let (a, b) = channel().unwrap();
+        for (sender, receiver) in [(&a, &b), (&b, &a)] {
+            let valid = "x".repeat(crate::control::MAX_FRAME - 2);
+            let oversized = format!("{valid}x");
+            assert_eq!(
+                ipc::send(sender, &oversized).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            ipc::send(sender, &valid).unwrap();
+            assert_eq!(ipc::receive::<String>(receiver).unwrap(), valid);
+        }
+    }
+
+    #[test]
     fn doctor_largest_preview_stays_in_one_datagram() {
         let mut page = Page {
             timestamp: u64::MAX,
@@ -333,12 +372,12 @@ mod tests {
             ..Default::default()
         };
         page.checks = doctor::Checks::base(0, false);
-        for _ in 0..18 {
+        while page.checks.0.len() < 26 {
             page.checks.0.push(doctor::Check {
                 location: doctor::Location::Engine,
                 status: Status::Skipped,
                 code: doctor::Finding::CredentialReference,
-                duration: 90000,
+                duration: u64::MAX,
             })
         }
         page.entries = vec![
@@ -356,18 +395,24 @@ mod tests {
             };
             doctor::PAGE
         ];
-        let bytes = serde_json::to_vec(&Snapshot {
+        let envelope = Snapshot {
             diagnostics: Some(Ok(page)),
             generation: u64::MAX,
             request: u64::MAX,
             seq: u64::MAX,
             ..Default::default()
-        })
-        .unwrap();
+        };
+        let bytes = serde_json::to_vec(&envelope).unwrap();
         assert!(
             bytes.len() <= crate::control::MAX_FRAME,
             "{} bytes",
             bytes.len()
         );
+        let (sender, receiver) = channel().unwrap();
+        ipc::send(&sender, &envelope).unwrap();
+        let result: Snapshot = ipc::receive(&receiver).unwrap();
+        let preview = result.diagnostics.unwrap().unwrap();
+        assert_eq!(preview.entries.len(), doctor::PAGE);
+        assert_eq!(preview.checks.0.len(), 26);
     }
 }

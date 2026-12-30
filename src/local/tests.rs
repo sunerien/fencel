@@ -180,8 +180,8 @@ impl Engine for Fake {
             Ok(())
         }
     }
-    fn context(&self) -> Result<String, Code> {
-        if self.offline {
+    fn context_with(&self, cancel: &mut dyn FnMut() -> bool) -> Result<String, Code> {
+        if self.offline || cancel() {
             Err(Code::Unavailable)
         } else {
             Ok("test".into())
@@ -1019,7 +1019,12 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
     ctx.input.text = endpoint.into();
     ctx.frame(&mut target, &mut client);
     ctx.frame(&mut target, &mut client);
-    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Use a Keychain proxy key",
+    );
     click(
         &mut ctx,
         &mut target,
@@ -1030,7 +1035,12 @@ fn network_gui_keeps_route_drafts_and_distinguishes_remote_checks() {
         &ctx,
         "Use HTTPS, System CA and one attempt. Save the revision and set its proxy key."
     ));
-    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Use a Keychain proxy key",
+    );
     for button in ["Attempts 1", "System CA", "Offline", "Direct", "HTTP proxy"] {
         click(&mut ctx, &mut target, &mut client, button);
     }
@@ -2268,7 +2278,12 @@ fn network_https_proxy_gui_requires_a_saved_revision_and_handles_locked_keys() {
     ctx.input.text = "https://proxy.example.test:443".into();
     ctx.frame(&mut target, &mut client);
     ctx.frame(&mut target, &mut client);
-    click(&mut ctx, &mut target, &mut client, "Proxy SecretRef");
+    click(
+        &mut ctx,
+        &mut target,
+        &mut client,
+        "Use a Keychain proxy key",
+    );
     assert!(!visible(&ctx, "Set proxy key"));
     click(&mut ctx, &mut target, &mut client, "Save revision");
     pump(&mut ctx, &mut target, &mut client);

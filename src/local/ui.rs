@@ -1,6 +1,7 @@
 //! One inherited private channel for the local development view. No listeners.
 mod creation;
 mod diagnostics;
+mod engine;
 mod files;
 use files::files_panel;
 mod hosts;
@@ -15,6 +16,8 @@ use navigation::Navigation;
 mod file_tests;
 #[cfg(test)]
 mod navigation_tests;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod test_driver;
 #[cfg(test)]
@@ -266,7 +269,19 @@ pub(super) fn serve<E: Engine>(
             remote::Op::List
         };
         let trace = Trace::new(req.context, request);
-        let mut page = run.hosts.handle(&run.store, op, req.host);
+        let mut page = if op.checking() {
+            let timeout = socket.read_timeout()?;
+            socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+            let page = run
+                .hosts
+                .handle_with(&run.store, op, req.host.clone(), &mut || {
+                    settings::cancelled(socket, &req)
+                });
+            socket.set_read_timeout(timeout)?;
+            page
+        } else {
+            run.hosts.handle(&run.store, op, req.host)
+        };
         if !accepted {
             page.fault = Some(if stale {
                 remote::Fault::Stale
@@ -573,6 +588,20 @@ fn notify_disconnect<E: Engine>(socket: &UnixDatagram, run: &mut Runtime<E>) -> 
     Ok(())
 }
 
+// macOS defaults to a 2 KiB datagram and a 4 KiB receive queue, including
+// overhead. Reserve enough space for the existing bounded protocol on both
+// ends before transferring the view descriptor. Never split or retry a request.
+fn channel() -> io::Result<(UnixDatagram, UnixDatagram)> {
+    use crate::control::MAX_FRAME;
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+    let pair = UnixDatagram::pair()?;
+    for socket in [&pair.0, &pair.1] {
+        set_socket_send_buffer_size(socket, MAX_FRAME)?;
+        set_socket_recv_buffer_size(socket, MAX_FRAME * 4)?;
+    }
+    Ok(pair)
+}
+
 fn controller() -> Result<(), Code> {
     let root = std::env::home_dir()
         .ok_or(Code::InvalidConfig)?
@@ -590,7 +619,7 @@ fn controller() -> Result<(), Code> {
     let grant = random()?;
     let mut last = 0;
     let io_err = |_: io::Error| Code::Unavailable;
-    let (server, client) = UnixDatagram::pair().map_err(io_err)?;
+    let (server, client) = channel().map_err(io_err)?;
     server
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(io_err)?;
@@ -636,7 +665,7 @@ fn controller() -> Result<(), Code> {
 }
 
 pub(crate) fn launch() -> ExitCode {
-    match controller() {
+    match engine::launch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!(
@@ -769,6 +798,14 @@ impl Client {
             draft,
         };
         ipc::send(&self.socket, &req).map_err(|_| Code::Unavailable)?;
+        if !matches!(
+            action,
+            Action::Host {
+                op: remote::Op::Review { .. }
+            }
+        ) {
+            self.targets.discard();
+        }
         if !matches!(self.network_op, Some(NetOp::Test { .. })) {
             self.drafts = settings::Drafts::default();
         }
@@ -963,8 +1000,29 @@ impl Client {
                 self.pending,
             );
         }
+        if self.pending
+            && let Some(Action::Host { op }) = self.nav.request
+            && op.checking()
+        {
+            ui.heading(match op {
+                remote::Op::Review { .. } => "Reading the SSH host key",
+                remote::Op::Probe { .. } => "Testing the route on the SSH host",
+                _ => "Testing SSH and container isolation",
+            });
+            if self.cancelled {
+                ui.text("Cancellation requested");
+            } else if ui.button("Cancel check").outline().clicked() {
+                self.cancelled = self.cancel(Action::Host {
+                    op: remote::Op::Cancel,
+                });
+            }
+            return None;
+        }
         if let Some(page) = &self.state.hosts {
             let action = self.targets.panel(ui, page, self.pending);
+            if action == Some(Action::Refresh) {
+                self.nav.go(navigation::Destination::Sandboxes);
+            }
             if page.stale {
                 self.stale_rows(ui);
             }
@@ -1067,13 +1125,21 @@ impl Client {
             && self.state.error.is_none()
             && let Some(page) = &self.state.credential
         {
-            return keys::panel(ui, page);
+            let action = keys::panel(ui, page);
+            if action == Some(Action::Refresh) {
+                self.nav.go(navigation::Destination::Sandboxes);
+            }
+            return action;
         }
         if !self.pending
             && self.state.error.is_none()
             && let Some(settings) = &mut self.state.settings
         {
-            return settings.panel(ui, &mut self.next, &mut self.drafts);
+            let action = settings.panel(ui, &mut self.next, &mut self.drafts);
+            if action == Some(Action::Refresh) {
+                self.nav.go(navigation::Destination::Sandboxes);
+            }
+            return action;
         }
         if self.transfer && self.pending {
             ui.heading("Preparing files");

@@ -12,6 +12,8 @@ pub(super) enum Fault {
     Timeout,
     Offline,
     Incompatible,
+    Cancelled,
+    Isolation,
     MissingImage,
     Stale,
     Conflict,
@@ -19,7 +21,7 @@ pub(super) enum Fault {
     Protocol,
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Draft {
     pub alias: String,
@@ -43,26 +45,39 @@ impl Draft {
         }
     }
 
-    fn validate(&self) -> Result<(), Fault> {
+    pub(super) fn field_error(&self) -> Option<&'static str> {
         let name = |s: &str| {
             s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         };
-        if self.alias.len() > 18
-            || !name(&self.alias)
-            || self.alias.eq_ignore_ascii_case("local")
-            || self.user.len() > 32
-            || !name(&self.user)
-            || self.port == 0
-            || self.host.len() > 180
+        if self.alias.len() > 18 || !name(&self.alias) || self.alias.eq_ignore_ascii_case("local") {
+            Some(
+                "Alias · Start with a letter and use up to 18 letters, digits, dots, dashes or underscores.",
+            )
+        } else if self.host.len() > 180
             || !(network::valid_host(&self.host) || self.host.parse::<std::net::Ipv6Addr>().is_ok())
-            || self.profile().proxy_tls()
-            || self.profile().remote_route().is_err()
         {
-            return Err(Fault::Invalid);
+            Some("SSH host or IP · Enter a hostname or address without a scheme, login or path.")
+        } else if self.port == 0 {
+            Some("Port · Enter a number from 1 to 65535.")
+        } else if self.user.len() > 32 || !name(&self.user) {
+            Some("SSH user · Enter a login name of up to 32 characters without a password.")
+        } else if self.profile().proxy_tls() || self.profile().remote_route().is_err() {
+            Some(
+                "Target HTTP proxy · Use http://host:port without credentials or a loopback address.",
+            )
+        } else {
+            None
         }
-        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), Fault> {
+        if self.field_error().is_some() {
+            Err(Fault::Invalid)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -82,9 +97,18 @@ pub(super) enum Op {
     Remove { id: u64 },
     Restore { id: u64 },
     Probe { id: u64 },
+    Cancel,
+}
+impl Op {
+    pub(super) fn checking(self) -> bool {
+        matches!(
+            self,
+            Self::Review { .. } | Self::Probe { .. } | Self::Test { .. }
+        )
+    }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Target {
     id: u64,
@@ -133,6 +157,8 @@ pub(super) struct Page {
     pub removing: bool,
     pub removed: bool,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_limits: bool,
     pub probe: Option<network::Report>,
     pub fault: Option<Fault>,
 }
@@ -142,6 +168,7 @@ enum Change {
     Remove(u64),
 }
 struct Review {
+    before: Vec<Target>,
     change: Change,
     token: u64,
     at: u64,
@@ -230,9 +257,15 @@ impl Manager {
         Ok(())
     }
 
-    fn review(&mut self, page: &mut Page, change: Change) -> Result<(), Fault> {
+    fn review(
+        &mut self,
+        page: &mut Page,
+        before: Vec<Target>,
+        change: Change,
+    ) -> Result<(), Fault> {
         let token = random().map_err(|_| Fault::Storage)?;
         self.review = Some(Review {
+            before,
             change,
             token,
             at: now(),
@@ -242,8 +275,30 @@ impl Manager {
     }
 
     pub fn handle(&mut self, store: &Store, op: Op, draft: Option<Draft>) -> Page {
+        self.handle_with(store, op, draft, &mut || false)
+    }
+
+    pub fn handle_with(
+        &mut self,
+        store: &Store,
+        op: Op,
+        draft: Option<Draft>,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Page {
         let mut page = Page::default();
-        if let Err(e) = self.apply(store, op, draft, &mut page) {
+        let mut stopped = false;
+        let mut check = || {
+            stopped = stopped || (op.checking() && cancel());
+            stopped
+        };
+        let result = self.apply(store, op, draft, &mut page, &mut check);
+        let result = if check() {
+            self.invalidate();
+            Err(Fault::Cancelled)
+        } else {
+            result
+        };
+        if let Err(e) = result {
             page = Page {
                 fault: Some(e),
                 ..Page::default()
@@ -273,13 +328,18 @@ impl Manager {
         op: Op,
         draft: Option<Draft>,
         page: &mut Page,
+        cancel: &mut impl FnMut() -> bool,
     ) -> Result<(), Fault> {
         let pending = self.review.take();
+        if cancel() {
+            return Err(Fault::Cancelled);
+        }
         if op == Op::Local {
             self.active = None;
             return Ok(());
         }
         let mut list = catalog(store)?;
+        let mut detach = false;
         let find = |id| {
             list.iter()
                 .find(|t| t.id == id)
@@ -287,6 +347,7 @@ impl Manager {
                 .ok_or(Fault::Invalid)
         };
         match op {
+            Op::Cancel => return Err(Fault::Conflict),
             Op::List => return Ok(()),
             Op::Local => unreachable!(),
             Op::Inspect { id } => return self.inspect(store, &find(id)?, page),
@@ -316,12 +377,12 @@ impl Manager {
                 };
                 let target = Target {
                     id,
-                    key: ssh::scan(&draft)?,
+                    key: ssh::scan(&draft, cancel)?,
                     draft,
                     removed: false,
                 };
                 self.inspect(store, &target, page)?;
-                return self.review(page, Change::Save(target));
+                return self.review(page, list, Change::Save(target));
             }
             Op::Remove { id } => {
                 let target = find(id)?;
@@ -330,12 +391,14 @@ impl Manager {
                 }
                 self.inspect(store, &target, page)?;
                 page.removing = true;
-                return self.review(page, Change::Remove(id));
+                return self.review(page, list, Change::Remove(id));
             }
             Op::Confirm { token } => {
                 let review = pending
                     .filter(|p| {
-                        token == p.token && now().checked_sub(p.at).is_some_and(|age| age < 120_000)
+                        token == p.token
+                            && p.before == list
+                            && now().checked_sub(p.at).is_some_and(|age| age < 120_000)
                     })
                     .ok_or(Fault::Conflict)?;
                 match review.change {
@@ -348,9 +411,7 @@ impl Manager {
                             .find(|t| t.id == id)
                             .ok_or(Fault::Invalid)?
                             .removed = true;
-                        if self.id() == id {
-                            self.active = None
-                        }
+                        detach = self.id() == id;
                     }
                 }
             }
@@ -371,7 +432,7 @@ impl Manager {
                         .as_ref()
                         .ok_or(Fault::Stale)?
                         .link
-                        .probe(&target.draft)?,
+                        .probe(&target.draft, cancel)?,
                 );
                 return Ok(());
             }
@@ -380,10 +441,13 @@ impl Manager {
                 if target.removed {
                     return Err(Fault::Conflict);
                 }
-                let (link, engine, version) = ssh::Link::connect(id, &target.draft, &target.key)?;
+                let (link, engine, version) =
+                    ssh::Link::connect(id, &target.draft, &target.key, cancel)?;
                 let root = store.target(id).map_err(|_| Fault::Storage)?;
                 if let Some(c) = self.active.as_mut().filter(|c| c.target.id == id) {
-                    if engine.context().map_err(|_| Fault::Offline)? != c.run.book.context {
+                    if engine.context_with(cancel).map_err(|_| Fault::Offline)?
+                        != c.run.book.context
+                    {
                         return Err(Fault::Changed);
                     }
                     if op == (Op::Use { id }) {
@@ -392,13 +456,16 @@ impl Manager {
                         c.link = link;
                         c.run.apply(Action::Refresh).map_err(|_| Fault::Stale)?;
                         c.stale = false;
+                    } else {
+                        engine.test_offline(cancel).map_err(|_| Fault::Isolation)?;
                     }
                 } else {
-                    let mut run = Runtime::open(&root, engine).map_err(|e| match e {
-                        Code::Denied => Fault::Changed,
-                        Code::Unavailable => Fault::Offline,
-                        _ => Fault::Storage,
-                    })?;
+                    let mut run =
+                        Runtime::open_with(&root, engine, cancel).map_err(|e| match e {
+                            Code::Denied => Fault::Changed,
+                            Code::Unavailable => Fault::Offline,
+                            _ => Fault::Storage,
+                        })?;
                     if !run.book.profiles.is_empty()
                         || run
                             .book
@@ -419,14 +486,23 @@ impl Manager {
                             run,
                             stale: false,
                         }));
+                    } else {
+                        run.engine
+                            .test_offline(cancel)
+                            .map_err(|_| Fault::Isolation)?;
                     }
                 }
+                page.verified_limits = matches!(op, Op::Test { .. });
                 page.version = Some(version);
                 return self.inspect(store, &target, page);
             }
         }
         store
             .write_json(HOSTS, &list, 16384)
-            .map_err(|_| Fault::Storage)
+            .map_err(|_| Fault::Storage)?;
+        if detach {
+            self.active = None;
+        }
+        Ok(())
     }
 }

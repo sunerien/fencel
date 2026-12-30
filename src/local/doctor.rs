@@ -32,6 +32,8 @@ pub(super) enum Finding {
     Daemon,
     Configuration,
     Permission,
+    Isolation,
+    Gateway,
     Image(Template),
     DockerVersion([u16; 3]),
     LinuxArm64,
@@ -71,10 +73,16 @@ impl Finding {
                 "Check the selected Docker daemon and Unix socket. Start the engine if needed."
             }
             Self::Configuration => {
-                "Set the absolute FENCEL_DOCKER_BIN and FENCEL_DOCKER_SOCKET paths."
+                "Choose a trusted engine at launch or check both FENCEL_DOCKER_BIN and FENCEL_DOCKER_SOCKET."
             }
             Self::Permission => {
                 "Check Docker socket permissions and SSH forwarding rights. Keep access private."
+            }
+            Self::Isolation => {
+                "Check the sandbox mounts, offline network and resource limits before restarting."
+            }
+            Self::Gateway => {
+                "Check the approved gateway and profile. A working proxy does not grant sandbox access."
             }
             Self::Image(_) => {
                 "Build or load the pinned image on this engine before using the template."
@@ -234,6 +242,8 @@ impl Checks {
                 Code::Incompatible => Finding::LinuxArm64,
                 Code::StorageFull => Finding::Storage,
                 Code::Denied => Finding::Permission,
+                Code::IsolationUnavailable => Finding::Isolation,
+                Code::GatewayUnavailable => Finding::Gateway,
                 Code::Conflict => Finding::Changed,
                 Code::InvalidState => Finding::State,
                 _ => Finding::Daemon,
@@ -377,7 +387,9 @@ pub(super) struct Page {
 }
 pub(super) const OMITTED: &str = "Addresses, accounts, paths, proxy settings, credentials, headers, commands, environment, prompts, replies, files and raw errors";
 const BUNDLE: &str = "diagnostics-v1.json";
-pub(super) const PAGE: usize = 5;
+// Leave room for engine, credential and route checks in the same IPC frame.
+// Only the preview is paginated. The export includes every reviewed event.
+pub(super) const PAGE: usize = 3;
 #[derive(Default)]
 pub(super) struct Service {
     result: Option<Page>,

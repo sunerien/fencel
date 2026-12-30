@@ -5,6 +5,8 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::Memory;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

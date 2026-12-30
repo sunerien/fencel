@@ -59,11 +59,20 @@ fn error(child: &mut Child) -> Fault {
 
 // Both inputs and expected outputs fit into one pipe buffer. Fail closed on
 // excessive output, even when a remote login banner blocks the writer.
-fn exchange(cmd: &mut Command, input: &[u8], seconds: u64) -> Result<String, Fault> {
+fn exchange(
+    cmd: &mut Command,
+    input: &[u8],
+    seconds: u64,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<String, Fault> {
+    if cancel() {
+        return Err(Fault::Cancelled);
+    }
     let mut child = cmd.spawn().map_err(|_| Fault::Offline)?;
     let _ = child.stdin.take().unwrap().write_all(input);
-    match network::wait_worker(&mut child, seconds, &mut || false) {
+    match network::wait_worker(&mut child, seconds, cancel) {
         Ok(()) => {}
+        Err(network::Problem::Cancelled) => return Err(Fault::Cancelled),
         Err(network::Problem::Timeout) => return Err(Fault::Timeout),
         Err(_) => return Err(error(&mut child)),
     }
@@ -81,7 +90,7 @@ fn exchange(cmd: &mut Command, input: &[u8], seconds: u64) -> Result<String, Fau
     Ok(data)
 }
 
-pub(super) fn scan(d: &Draft) -> Result<String, Fault> {
+pub(super) fn scan(d: &Draft, cancel: &mut impl FnMut() -> bool) -> Result<String, Fault> {
     d.validate()?;
     let start = Instant::now();
     let mut scan = command("/usr/bin/ssh-keyscan");
@@ -94,7 +103,7 @@ pub(super) fn scan(d: &Draft) -> Result<String, Fault> {
         &d.port.to_string(),
         &d.host,
     ]);
-    let data = exchange(&mut scan, &[], 8).map_err(|e| {
+    let data = exchange(&mut scan, &[], 8, cancel).map_err(|e| {
         if start.elapsed().as_secs() >= 5 {
             Fault::Timeout
         } else {
@@ -204,8 +213,13 @@ impl Link {
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
-    pub(super) fn connect(id: u64, d: &Draft, key: &str) -> Result<(Self, Docker, String), Fault> {
-        if scan(d)? != key {
+    pub(super) fn connect(
+        id: u64,
+        d: &Draft,
+        key: &str,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Result<(Self, Docker, String), Fault> {
+        if scan(d, cancel)? != key {
             return Err(Fault::Changed);
         }
         let dir = format!(
@@ -232,9 +246,9 @@ impl Link {
             .spawn()
             .map_err(|_| Fault::Offline)?;
         link.child = Some(child);
-        link.ready()?;
+        link.ready(cancel)?;
         let bin = std::env::var("FENCEL_DOCKER_BIN").map_err(|_| Fault::Invalid)?;
-        let mut docker = Docker::connect(&bin, &path).map_err(|e| {
+        let mut docker = Docker::connect_with(&bin, &path, cancel).map_err(|e| {
             if e == Code::Incompatible {
                 Fault::Incompatible
             } else {
@@ -243,16 +257,19 @@ impl Link {
         })?;
         docker.target = Some(id);
         let version = docker
-            .command(&[
-                "version",
-                "--format",
-                "{{.Server.Os}}/{{.Server.Arch}}/{{.Server.APIVersion}}",
-            ])
+            .query(
+                &[
+                    "version",
+                    "--format",
+                    "{{.Server.Os}}/{{.Server.Arch}}/{{.Server.APIVersion}}",
+                ],
+                cancel,
+            )
             .map_err(|_| Fault::Incompatible)?;
         compatible(&version)?;
         let image = Template::Dev.config();
         if docker
-            .command(&["image", "inspect", "--format", "{{.Id}}", image])
+            .query(&["image", "inspect", "--format", "{{.Id}}", image], cancel)
             .as_deref()
             != Ok(image)
         {
@@ -261,7 +278,7 @@ impl Link {
         Ok((link, docker, version))
     }
 
-    fn ready(&mut self) -> Result<(), Fault> {
+    fn ready(&mut self, cancel: &mut impl FnMut() -> bool) -> Result<(), Fault> {
         let child = self.child.as_mut().unwrap();
         let stdout = child.stdout.as_mut().unwrap();
         rustix::fs::fcntl_setfl(&*stdout, rustix::fs::OFlags::NONBLOCK)
@@ -270,6 +287,9 @@ impl Link {
         let mut buf = [0; 32];
         let mut pos = 0;
         while Instant::now() < deadline {
+            if cancel() {
+                return Err(Fault::Cancelled);
+            }
             if child.try_wait().map_err(|_| Fault::Offline)?.is_some() {
                 return Err(error(child));
             }
@@ -290,7 +310,11 @@ impl Link {
         Err(Fault::Timeout)
     }
 
-    pub(super) fn probe(&self, d: &Draft) -> Result<network::Report, Fault> {
+    pub(super) fn probe(
+        &self,
+        d: &Draft,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> Result<network::Report, Fault> {
         d.validate()?;
         let input = serde_json::json!({"proxy":d.profile().proxy(),"ca":null,"connect":3,"read":4,"total":12,"attempts":1,"gateway":false,"remote":true});
         let source = STANDARD.encode(include_bytes!("../../../runtime/preflight.py"));
@@ -302,6 +326,7 @@ impl Link {
             cmd.args(["--", &d.host, &script]),
             input.to_string().as_bytes(),
             22,
+            cancel,
         )?;
         serde_json::from_str(&out).map_err(|_| Fault::Protocol)
     }

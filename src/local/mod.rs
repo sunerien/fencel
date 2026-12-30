@@ -381,7 +381,10 @@ trait Engine {
     fn remote(&self) -> bool {
         false
     }
-    fn context(&self) -> Result<String, Code>;
+    fn context(&self) -> Result<String, Code> {
+        self.context_with(&mut || false)
+    }
+    fn context_with(&self, cancel: &mut dyn FnMut() -> bool) -> Result<String, Code>;
     fn volume(&self, r: &Resource) -> Result<bool, Code>;
     fn allocate(&mut self, r: &Resource) -> Result<(), Code>;
     fn create(&mut self, r: &Resource) -> Result<String, Code>;
@@ -425,8 +428,11 @@ struct Runtime<E> {
 
 impl<E: Engine> Runtime<E> {
     fn open(path: &Path, engine: E) -> Result<Self, Code> {
+        Self::open_with(path, engine, &mut || false)
+    }
+    fn open_with(path: &Path, engine: E, cancel: &mut dyn FnMut() -> bool) -> Result<Self, Code> {
         let store = Store::open(path)?;
-        let context = engine.context()?;
+        let context = engine.context_with(cancel)?;
         let book = match store
             .read_bounded(FILE, LIMIT)
             .map_err(|_| Code::InvalidState)?

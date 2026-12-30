@@ -87,10 +87,20 @@ impl<E: Engine> Runtime<E> {
             return Err(Problem::PolicyDenied);
         }
         self.check().map_err(|_| Problem::Unavailable)?;
+        let name = account(self.book.generation, revision, profile);
+        // Compare inside the controller only. A diagnostic test still reads
+        // the credential for the first time after the user authorizes it.
+        let original = if intent == Intent::Test {
+            None
+        } else {
+            Some(digest(vault.read(&name).map_err(failure)?.as_ref()))
+        };
         let entry = approve(&profile.endpoint, revision, intent).map_err(failure)?;
         self.check().map_err(|_| Problem::Unavailable)?;
-        let name = account(self.book.generation, revision, profile);
         let saved = vault.read(&name).map_err(failure)?;
+        if original.is_some_and(|before| before != digest(saved.as_ref())) {
+            return Err(Problem::Stale);
+        }
         match intent {
             Intent::Store => {
                 let key = entry

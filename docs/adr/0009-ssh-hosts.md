@@ -46,8 +46,18 @@ or firewall policy, opens a Docker TCP listener or manages a VPN.
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` at the server console.
    Only then choose **Confirm verified key** within two minutes. A different
    operation invalidates the review. A scan alone never authenticates a host.
-4. **Test host** validates the pin, permissions, platform, API and image.
+   A catalog change during review also invalidates confirmation. Reload
+   the alias and verify it again. Leaving the form discards unsaved inputs.
+4. **Test host** validates the pin, permissions, platform, API, image and
+   any existing journal binding. It runs a disposable Development container
+   with a temporary workspace and no project mounts. It checks the guest
+   UID, read-only root, writable workspace, loopback-only network and
+   effective CPU, memory and PID limits. Extra interfaces, even unused
+   tunnel devices created by the kernel, fail the network check.
+   **Cancel check** stops the local worker and discards the result. A
+   container already launched can complete independently with `--rm`.
    **Use host** binds the engine ID and reconciles the target journal.
+   It skips the disposable test. Real creation still verifies isolation.
    Check the SSH alias in the header before **Open sandboxes**. Choose
    **Create sandbox**, **Terminal** or **Files & export** as on the Mac.
    Development workloads keep the same 15-minute lifetime, UID, CPU,
@@ -121,7 +131,8 @@ forwards the request.
 cargo test --locked --offline --all-features local::remote::tests::live_ssh -- --ignored
 ```
 
-The test drives CPUI host management, verifies the independent pin, kills
+The test drives CPUI host management, verifies the independent pin,
+checks the disposable isolation result without switching hosts, kills
 the tunnel during upload, reconnects to existing compute, reads a session
 after controller restart and checks literal paths and arguments. It then
 stops and removes compute, restores the archived alias, exports the retained

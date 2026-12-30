@@ -351,3 +351,40 @@ fn network_proxy_key_check_cannot_send_credentials_or_claim_failure() {
             .all(|r| r.code != Finding::ModelAuth || r.status == Status::Skipped)
     );
 }
+
+#[test]
+fn reachable_proxy_cannot_hide_a_failed_sandbox_policy() {
+    for (failure, name) in [
+        (Code::IsolationUnavailable, "Isolation"),
+        (Code::GatewayUnavailable, "Gateway"),
+    ] {
+        let mut c = Checks::default();
+        c.failure(false, failure, Instant::now());
+        c.route(
+            Ok(network::Report {
+                durations: Default::default(),
+                code: network::Finding::Reachable,
+                attempt: 1,
+                passed: vec![
+                    Stage::Dns,
+                    Stage::Tcp,
+                    Stage::Connect,
+                    Stage::Tls,
+                    Stage::Endpoint,
+                ],
+                failed: None,
+                status: Some(401),
+            }),
+            Instant::now(),
+        );
+        let rows = c.rows();
+        assert!(
+            rows.iter()
+                .any(|v| v["code"] == name && v["status"] == "fail")
+        );
+        assert!(
+            rows.iter()
+                .any(|v| v["code"] == "Proxy" && v["status"] == "pass")
+        );
+    }
+}

@@ -65,6 +65,10 @@ pub(super) struct Settings {
     report: Option<Report>,
     problem: Option<Problem>,
     saved_now: bool,
+    #[serde(skip)]
+    stale: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned: Vec<u64>,
 }
 
 pub(super) fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
@@ -81,7 +85,13 @@ pub(super) fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
                         && c.request == req.request
                         && req.generation == c.generation
                         && req.after == c.after
-                        && if matches!(req.action, Action::Wizard { .. }) {
+                        && if matches!(req.action, Action::Host { .. }) {
+                            diagnostics::clean(&c)
+                                && c.action
+                                    == Action::Host {
+                                        op: remote::Op::Cancel,
+                                    }
+                        } else if matches!(req.action, Action::Wizard { .. }) {
                             diagnostics::clean(&c)
                                 && c.action
                                     == Action::Wizard {
@@ -146,6 +156,8 @@ pub(super) fn reply<E: Engine>(
         report: None,
         problem: None,
         saved_now: false,
+        stale: false,
+        pinned: vec![],
     };
     if let NetOp::ProxyKey { remove, .. } = op {
         use credentials::proxy::Intent;
@@ -264,6 +276,14 @@ pub(super) fn reply<E: Engine>(
             _ => unreachable!(),
         }
     }
+    // Only active compute can use a revision. Retained volumes keep data only.
+    page.pinned = run
+        .book
+        .items
+        .iter()
+        .filter(|r| r.active() && r.profile == page.revision)
+        .map(|r| r.id)
+        .collect();
     response.settings = Some(page);
     ipc::send(socket, &response)
 }
@@ -314,16 +334,43 @@ impl Drafts {
     }
 }
 
-fn proxy_fields(ui: &mut Ui<'_>, draft: &mut Profile) {
+/// The editor masks pasted input immediately. Echo only a parsed host and port,
+/// never an untrusted URL, including on the first frame after a paste.
+pub(super) fn proxy_input(
+    ui: &mut Ui<'_>,
+    label: &str,
+    endpoint: &mut String,
+    limit: usize,
+) -> bool {
+    use zeroize::Zeroize;
     ui.row().w_fill().gap(12).items_center().children(|ui| {
-        ui.text("Proxy address").font_medium();
-        ui.text_input(&mut draft.endpoint)
-            .aria_label("Proxy address")
-            .placeholder("http:// or https:// · Host and port only")
-            .max_length(208);
+        ui.text(label).font_medium();
+        ui.text_input(endpoint)
+            .aria_label(label)
+            .password()
+            .placeholder("Host and port only · No login or password")
+            .max_length(limit);
     });
+    if endpoint.contains(['@', '?', '#', '%']) || endpoint.to_ascii_lowercase().contains("sk-ant-")
+    {
+        endpoint.zeroize();
+        return false;
+    }
+    if parse_proxy(endpoint).is_some() {
+        ui.text(&*endpoint).w_fill().text_sm().mono();
+    }
+    true
+}
+
+fn proxy_fields(ui: &mut Ui<'_>, draft: &mut Profile) {
+    proxy_input(ui, "Proxy address", &mut draft.endpoint, 208);
     ui.row().gap(8).children(|ui| {
-        if button(ui, "Proxy SecretRef", draft.secret.is_some(), draft.bypass) {
+        if button(
+            ui,
+            "Use a Keychain proxy key",
+            draft.secret.is_some(),
+            draft.bypass,
+        ) {
             draft.secret = draft.secret.is_none().then_some(SecretRef::Proxy);
         }
         if button(
@@ -580,6 +627,7 @@ impl Settings {
             }
         }
         if before != *draft {
+            self.stale |= self.problem.is_some() || self.report.is_some();
             self.problem = None;
             self.report = None;
             self.saved_now = false;
@@ -625,6 +673,25 @@ impl Settings {
         let revision = self.revision;
         let draft = &self.draft;
         let changed = *draft != self.saved;
+        if self.stale {
+            ui.text("Check out of date · Test the edited settings again")
+                .text_sm()
+                .font_semibold();
+        }
+        if !self.pinned.is_empty() && (changed || draft.secret.is_some()) {
+            ui.text(
+                "Existing sandboxes keep their saved revision. New selections apply at creation.",
+            )
+            .text_sm();
+            for id in &self.pinned {
+                ui.text(format!("Keeps r{revision} · {id:016x}"))
+                    .text_sm()
+                    .mono();
+            }
+        }
+        if draft.secret.is_some() && !changed {
+            ui.text(format!("Mac Keychain · HTTPS proxy r{revision} · Changes affect future checks on this revision only.")).text_sm();
+        }
         ui.row().gap(8).items_center().children(|ui| {
             let disabled = draft.check(Site::Mac).is_err();
             for (name, site) in [
@@ -856,6 +923,8 @@ mod tests {
                 draft: profile,
                 problem: None,
                 saved_now: false,
+                stale: false,
+                pinned: vec![u64::MAX; 12],
                 report: Some(Report {
                     durations: Default::default(),
                     code: Finding::Reachable,
