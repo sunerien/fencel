@@ -17,7 +17,8 @@ separate from this control surface.
    shows the execution target, hosts, diagnostics and applicable local
    controls. Use Tab or Shift-Tab to move focus. The navigation buttons use
    a focus outline and text labels. **Sandboxes** returns to the list.
-3. Open a workspace by its hexadecimal ID. The same slot name may appear in
+3. Follow the [creation steps](local-runtime.md#launch) or open a workspace
+   by its hexadecimal ID. The same slot name may appear in
    several retained rows. **Overview**, **Terminal** or **Claude Code**,
    **Files** and **Events** act on the selected ID. **Claude API** appears
    for the Messages profile. **Resources** inspects that workspace.
@@ -59,8 +60,8 @@ the single pending request. An idle disconnect notice must identify the
 active SSH host and journal. The controller sends complete bounded lists
 for lifecycle updates, including up to five recent events. A fresh query
 reconciles gaps. Older and duplicate progress cannot keep the view waiting.
-The periodic read is disabled during a confirmation, a tool interaction or
-a connection error. Terminal and API panels read their own session updates.
+The periodic read pauses during a confirmation, a tool interaction, an
+unconfirmed project import or a connection error. Terminal and API panels read their own session updates.
 
 The request deadline is 45 seconds by default and 180 seconds for longer
 operations. It limits waiting in the view. A timeout cannot establish that

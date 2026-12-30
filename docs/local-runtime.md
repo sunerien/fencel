@@ -50,26 +50,51 @@ A different builder may produce a different ID. Review the image,
 build receipt, scan and SBOM before changing the catalog. This controller
 never pulls an image or resolves a tag.
 
-1. Choose Studio or Scratch and an image. **Create sandbox** reserves the
-   slot, creates a private named Docker volume and starts the task. The
-   controller checks the mount policy, UID/GID, loopback-only interface,
-   read-only root and actual cgroup limits. It requires all nine Linux
-   egress denials and verifies any selected gateway before showing Running.
-2. **Resources** shows target measurements, remaining time and active work.
+1. Check the target in the header. Choose Studio or Scratch and a template.
+   Development and an empty offline workspace are the defaults. Choose
+   **Advanced** for limits, tools, dotfile policy and key references.
+   Use **Network settings** to select a different profile. An SSH target
+   supports offline Development only. Changing targets clears the draft.
+2. Choose **Review sandbox** or **Project copy** and **Choose folder**.
+   Check the host, sandbox ID, image policy, resource limits, profile and
+   credential scope. For a copy, review the [source and skipped entries](workspace-transfers.md#copy-during-creation).
+   **Edit configuration** drops the review. No project script or paid
+   session starts automatically.
+3. **Create sandbox** uses the reviewed ID once. The controller reserves
+   the slot, verifies the installed image, creates private storage and
+   starts compute. It checks the mount policy, UID/GID, loopback-only
+   interface, read-only root and cgroup limits. It requires all nine Linux
+   egress denials and verifies any selected gateway before Running.
+   Progress shows actual journal stages and elapsed time. A missing or
+   mismatched image requires operator installation and a fresh review.
+4. Check **Overview**, then enter **Terminal** or **Files**.
+   **Resources** shows target measurements, remaining time and active work.
    New compute exits at the first of **Stop**, five minutes of inactivity
    or the 15-minute creation deadline. Closing the window leaves the guest
    supervisor running. **Refresh** reconciles the engine with the journal.
-3. Choose **Remove compute · Keep files** for one stopped sandbox or
+5. **Stop** reviews the sandbox ID, target, active commands and API
+   streams. An unknown count means work may still be in progress.
+   **Keep running** cancels. **Confirm stop** ends compute and its
+   sessions after a fresh check. Unsaved work can be lost. Files in the
+   workspace remain available.
+6. Choose **Remove compute · Keep files** for one stopped sandbox or
    **Preview cleanup** for the selected host. Review the IDs, ownership and
    retention scope. **Confirm compute cleanup** removes matching containers
    by full ID. The retained volume keeps its own ID. Reusing a slot creates
    a new empty workspace. Use **Files & export** on the retained ID to recover
    results. See [limits and recovery](adr/0010-resource-limits.md).
-4. **Review deletion** requests a one-use preview for that retained volume.
+7. **Review deletion** requests a one-use preview for that retained volume.
    **Keep files** cancels it. **Confirm permanent deletion** expires after
    30 seconds. The controller rechecks ownership before removing the exact
    named volume. A crash during deletion requires inspection. The controller
    never replays a purge.
+
+If a request times out, reconnect or reopen and find the original ID in
+the list and **Events** before choosing another action. Correlate the
+request number with **Diagnostics**. A review expires after three minutes
+or a change to its host or journal. An accepted operation can continue
+after the window closes. See [lifecycle recovery](adr/0012-lifecycle-recovery.md)
+for interrupted creation, uncertain ownership and cleanup.
 
 ## Diagnostics
 

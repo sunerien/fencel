@@ -103,6 +103,9 @@ fn restart_never_replays_start_or_purges_files() {
 
 #[derive(Default)]
 pub(super) struct Fake {
+    pub(super) allocation_error: Option<Code>,
+    #[cfg(feature = "local-runtime")]
+    pub(super) measured_jobs: Option<Vec<u64>>,
     volume: bool,
     exists: bool,
     starts: u32,
@@ -178,7 +181,27 @@ impl Engine for Fake {
             Ok(self.volume)
         }
     }
+    #[cfg(feature = "local-runtime")]
+    fn measure(&self, _: &Resource) -> Result<resources::Sample, Code> {
+        let jobs = self.measured_jobs.clone().ok_or(Code::Unavailable)?;
+        Ok(resources::Sample {
+            ttl: 800,
+            idle: 200,
+            jobs,
+            streams: 0,
+            cpu_milli: 1,
+            memory: 200,
+            pids: 4,
+            tmp: 0,
+            claude: 0,
+            free: 100 << 20,
+            oom_kills: 0,
+        })
+    }
     fn allocate(&mut self, _: &Resource) -> Result<(), Code> {
+        if let Some(code) = self.allocation_error {
+            return Err(code);
+        }
         self.volume = true;
         Ok(())
     }
@@ -424,12 +447,20 @@ fn private_view_must_refresh_and_cannot_regress() {
     client.grant = 123;
     client.send(Action::Refresh).unwrap();
     drain(&mut client, &mut run);
-    client.send(create).unwrap();
-    drain(&mut client, &mut run);
+    let id = client.reviewed(
+        &server,
+        &mut run,
+        &mut last,
+        wizard::Intent::Create {
+            name: Workspace::Studio,
+            template: Template::Dev,
+            profile: 0,
+            project: None,
+        },
+    );
     assert_eq!(client.state.rows[0].phase, Phase::Running);
     assert_eq!(client.state.seq, 4);
-    client.send(Action::Stop { id: 31 }).unwrap();
-    drain(&mut client, &mut run);
+    client.reviewed(&server, &mut run, &mut last, wizard::Intent::Stop { id });
     assert_eq!(client.state.rows[0].phase, Phase::Stopped);
 }
 
@@ -464,10 +495,12 @@ fn exercise_view(engine: impl Engine) {
     let mut last = 0;
     client.send(Action::Refresh).unwrap();
     for (button, volume) in [
+        ("Review sandbox", false),
         ("Create sandbox", false),
         ("Resources", true),
         ("Back to sandboxes", true),
         ("Stop", true),
+        ("Confirm stop", true),
         ("Remove compute · Keep files", true),
         ("Confirm compute cleanup", true),
         ("Back to sandboxes", true),
@@ -844,6 +877,7 @@ fn network_gui_saves_selects_and_recovers_previous_versions() {
         "Direct",
         "Save revision",
         "Use for next sandbox",
+        "Review sandbox",
         "Create sandbox",
     ] {
         if button != "Save revision" {
@@ -1148,6 +1182,7 @@ fn gateway_gui_requires_a_new_revision_and_an_explicit_click() {
         ("Allow API status check", false),
         ("Save revision", false),
         ("Use for next sandbox", true),
+        ("Review sandbox", true),
         ("Create sandbox", true),
         ("Check API status", true),
     ] {
@@ -1249,8 +1284,7 @@ fn live_gateway_isolates_two_workspaces() {
             },
         )
         .unwrap();
-    let (a, b) = (random().unwrap(), random().unwrap());
-    eprintln!("disposable gateway ids {a:016x} {b:016x}");
+
     let (server, view) = std::os::unix::net::UnixDatagram::pair().unwrap();
     server
         .set_read_timeout(Some(std::time::Duration::from_secs(1)))
@@ -1258,26 +1292,33 @@ fn live_gateway_isolates_two_workspaces() {
     let mut client = ui::Client::new(view).unwrap();
     client.grant = random().unwrap();
     let mut last = 0;
-    for action in [
-        Action::Refresh,
-        Action::Create {
-            id: a,
+    client.send(Action::Refresh).unwrap();
+    ui::serve(&server, &mut run, client.grant, &mut last).unwrap();
+    client.receive().unwrap();
+    assert_eq!(client.state.error, None);
+    let a = client.reviewed(
+        &server,
+        &mut run,
+        &mut last,
+        wizard::Intent::Create {
             name: Workspace::Studio,
-            template: Template::Dev,
             profile,
-        },
-        Action::Create {
-            id: b,
-            name: Workspace::Scratch,
             template: Template::Dev,
-            profile: 0,
+            project: None,
         },
-    ] {
-        client.send(action).unwrap();
-        ui::serve(&server, &mut run, client.grant, &mut last).unwrap();
-        client.receive().unwrap();
-        assert_eq!(client.state.error, None);
-    }
+    );
+    let b = client.reviewed(
+        &server,
+        &mut run,
+        &mut last,
+        wizard::Intent::Create {
+            name: Workspace::Scratch,
+            profile: 0,
+            template: Template::Dev,
+            project: None,
+        },
+    );
+    eprintln!("disposable gateway ids {a:016x} {b:016x}");
     drop(run);
     let mut run = Runtime::open(&path, Docker::selected().unwrap()).unwrap();
     run.apply(Action::Refresh).unwrap();
@@ -1339,6 +1380,7 @@ fn gateway_fetch_preview_is_bound_to_the_workspace() {
         ("npm registry", false),
         ("Save revision", false),
         ("Use for next sandbox", true),
+        ("Review sandbox", true),
         ("Create sandbox", true),
         ("Review HTTPS access", true),
         ("Allow one GET", true),
@@ -1797,40 +1839,43 @@ fn doctor_traces_typed_results_without_touching_session_input() {
     let mut client = ui::Client::new(view).unwrap();
     client.grant = 123;
     let mut last = 0;
-    for action in [
-        Action::Refresh,
-        Action::Create {
-            id: 23,
+    client.send(Action::Refresh).unwrap();
+    ui::serve(&server, &mut run, 123, &mut last).unwrap();
+    client.receive().unwrap();
+    let id = client.reviewed(
+        &server,
+        &mut run,
+        &mut last,
+        wizard::Intent::Create {
             name: Workspace::Studio,
-            profile: 0,
             template: Template::Dev,
+            profile: 0,
+            project: None,
         },
-        Action::Execution {
-            id: 23,
+    );
+    client
+        .send(Action::Execution {
+            id,
             op: execution::Op::Read {
                 session: 44,
                 out: 0,
                 err: 0,
             },
-        },
-    ] {
-        client.send(action).unwrap();
-        ui::serve(&server, &mut run, 123, &mut last).unwrap();
-        client.receive().unwrap();
-    }
+        })
+        .unwrap();
+    ui::serve(&server, &mut run, 123, &mut last).unwrap();
+    client.receive().unwrap();
     let bytes = std::fs::read(path.join("events-v1.json")).expect("diagnostic event history");
     let events: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(events[0]["event"], "create");
     assert_eq!(events[0]["outcome"], "pass");
-    assert_eq!(events[1]["sandbox_id"], 23);
+    assert_eq!(events[1]["sandbox_id"], id);
     assert_eq!(events[1]["session_id"], 44);
     assert_eq!(events[1]["outcome"], "fail");
     assert!(events[1]["duration"].is_number());
     std::fs::write(path.join("events-v1.json"), b"SYNTHETIC-CANARY").unwrap();
-    client.send(Action::Stop { id: 23 }).unwrap();
-    ui::serve(&server, &mut run, 123, &mut last).unwrap();
-    client.receive().unwrap();
-    assert_eq!(run.book.get(23).unwrap().phase, Phase::Stopped);
+    client.reviewed(&server, &mut run, &mut last, wizard::Intent::Stop { id });
+    assert_eq!(run.book.get(id).unwrap().phase, Phase::Stopped);
 }
 #[cfg(feature = "local-runtime")]
 #[test]

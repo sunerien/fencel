@@ -81,7 +81,13 @@ pub(super) fn cancelled(socket: &UnixDatagram, req: &Request) -> bool {
                         && c.request == req.request
                         && req.generation == c.generation
                         && req.after == c.after
-                        && if matches!(req.action, Action::Doctor { .. } | Action::Refresh) {
+                        && if matches!(req.action, Action::Wizard { .. }) {
+                            diagnostics::clean(&c)
+                                && c.action
+                                    == Action::Wizard {
+                                        op: wizard::Op::Cancel,
+                                    }
+                        } else if matches!(req.action, Action::Doctor { .. } | Action::Refresh) {
                             diagnostics::clean(&c)
                                 && c.action
                                     == Action::Doctor {
